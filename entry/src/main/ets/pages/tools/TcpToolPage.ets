@@ -5,6 +5,7 @@ import { TargetInputCard } from '../../components/tools/TargetInputCard';
 import { QuickChipRow } from '../../components/tools/QuickChipRow';
 import { ResultStatGrid, ResultStatItem } from '../../components/tools/ResultStatGrid';
 import { TerminalPanel } from '../../components/tools/TerminalPanel';
+import { WarningNotice } from '../../components/tools/WarningNotice';
 
 @Entry
 @Component
@@ -31,7 +32,7 @@ struct TcpToolPage {
     }
     this.running = true;
     this.status = '连接中';
-    this.logs = [`nc -vz ${this.target} ${this.port}`];
+    this.logs = [`nc -vz ${this.target} ${this.port}`, '说明：这是 TCP 应用层探测，不等同 ICMP Ping。'];
     try {
       const result = await TcpProbeService.probe(this.target, portNumber, 3000);
       this.status = result.status === 'open' ? '开放' : '关闭/超时';
@@ -43,18 +44,21 @@ struct TcpToolPage {
         `port: ${result.port} ${result.serviceName}`,
         `status: ${result.status}`,
         `duration: ${result.durationMs}ms`,
-        result.errorMessage
+        result.errorMessage,
+        result.status === 'open' ? '' : '目标端口不可达可能来自防火墙、运营商/模拟器策略或服务未监听。请先验证 DNS 和 HTTP GET。'
       ].filter((item: string) => item.length > 0);
     } catch (error) {
       this.status = '失败';
-      this.logs = ['TCP 测试失败，请检查目标、端口和网络权限。'];
+      this.logs = ['TCP 测试失败，请检查目标、端口和网络权限。', '模拟器可能限制特定端口连通性，结果不代表真实局域网；建议真机同 Wi-Fi 复测。'];
+    } finally {
+      this.running = false;
     }
-    this.running = false;
   }
 
   build() {
     Column() {
       ToolPageShell({ title: 'TCP 连接测试', subtitle: '检测主机端口连通性', accentColor: '#F28C2B' }) {
+        WarningNotice({ title: '探测说明', message: '默认端口 443 是 TCP 应用层连通性探测，不等同 ICMP Ping；模拟器网络策略可能影响端口结果。', accentColor: '#F28C2B' })
         TargetInputCard({ title: '目标与端口', placeholder: '主机或 IP', target: $target, showPort: true, port: $port })
         QuickChipRow({ items: this.quickTargets, accentColor: '#F28C2B', onSelect: (value: string) => {
           this.target = value;
@@ -90,7 +94,7 @@ struct TcpToolPage {
       .height(48)
       .textAlign(TextAlign.Center)
       .backgroundColor(this.running ? AppColors.disabledText : '#F28C2B')
-      .borderRadius(24)
+      .borderRadius(12)
       .onClick(() => {
         this.run();
       })

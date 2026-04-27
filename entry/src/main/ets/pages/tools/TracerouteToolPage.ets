@@ -4,6 +4,7 @@ import { TcpProbeService } from '../../services/TcpProbeService';
 import { NetworkInfoService } from '../../services/NetworkInfoService';
 import { ToolPageShell } from '../../components/tools/ToolPageShell';
 import { TargetInputCard } from '../../components/tools/TargetInputCard';
+import { QuickChipRow } from '../../components/tools/QuickChipRow';
 import { TerminalPanel } from '../../components/tools/TerminalPanel';
 import { WarningNotice } from '../../components/tools/WarningNotice';
 
@@ -14,6 +15,8 @@ struct TracerouteToolPage {
   @State port: string = '443';
   @State running: boolean = false;
   @State logs: Array<string> = ['当前为应用层分段诊断，不是真实 TTL 路由追踪'];
+  private quickTargets: Array<string> = ['www.huawei.com', 'www.baidu.com', 'developer.huawei.com'];
+  private quickPorts: Array<string> = ['80', '443', '8080'];
 
   async run(): Promise<void> {
     if (this.running) {
@@ -43,6 +46,12 @@ struct TracerouteToolPage {
       ToolPageShell({ title: 'Traceroute', subtitle: '应用层分段诊断', accentColor: '#9C27B0' }) {
         WarningNotice({ title: '非真实路由追踪', message: '当前不会修改 TTL 获取每跳路由，仅展示本机、网关、DNS、TCP 的分段诊断结果。', accentColor: '#9C27B0' })
         TargetInputCard({ title: '目标与端口', placeholder: '主机或 IP', target: $target, showPort: true, port: $port })
+        QuickChipRow({ items: this.quickTargets, accentColor: '#9C27B0', onSelect: (value: string) => {
+          this.target = value;
+        } })
+        QuickChipRow({ items: this.quickPorts, accentColor: '#9C27B0', onSelect: (value: string) => {
+          this.port = value;
+        } })
         this.ActionButton('开始诊断')
         TerminalPanel({ title: this.running ? '诊断中' : '诊断结果', command: `trace-app ${this.target}:${this.port}`, logs: this.logs, accentColor: '#9C27B0' })
       }
@@ -61,7 +70,7 @@ struct TracerouteToolPage {
       .height(48)
       .textAlign(TextAlign.Center)
       .backgroundColor(this.running ? AppColors.disabledText : '#9C27B0')
-      .borderRadius(24)
+      .borderRadius(12)
       .onClick(() => {
         this.run();
       })

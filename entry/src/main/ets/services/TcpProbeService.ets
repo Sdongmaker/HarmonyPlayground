@@ -2,19 +2,21 @@ import socket from '@ohos.net.socket';
 import { TcpProbeResult, getPortName } from '../models/NetworkToolModels';
 import { parseIPv4 } from './NetworkInfoService';
 import { DnsService } from './DnsService';
+import { normalizeHostTarget } from './NetworkTargetUtils';
 
 export class TcpProbeService {
   static async probe(host: string, port: number, timeout: number = 3000): Promise<TcpProbeResult> {
     const result = new TcpProbeResult();
-    result.host = host;
+    const targetHost = normalizeHostTarget(host);
+    result.host = targetHost;
     result.port = port;
     result.serviceName = getPortName(port, 'TCP');
     const startedAt = Date.now();
     const tcp = socket.constructTCPSocketInstance();
 
     try {
-      const resolved = parseIPv4(host).length === 4 || host.indexOf(':') >= 0 ? [host] : await DnsService.resolveAddresses(host);
-      const target = resolved.length > 0 ? resolved[0] : host;
+      const resolved = parseIPv4(targetHost).length === 4 || targetHost.indexOf(':') >= 0 ? [targetHost] : await DnsService.resolveAddresses(targetHost);
+      const target = resolved.length > 0 ? resolved[0] : targetHost;
       result.resolvedAddress = target;
       await tcp.connect({ address: { address: target, port: port }, timeout: timeout });
       result.durationMs = Date.now() - startedAt;

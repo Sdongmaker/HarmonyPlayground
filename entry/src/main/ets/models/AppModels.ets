@@ -30,6 +30,17 @@ export class HealthScore {
   summary: string = '点击开始体检，查看当前网络健康状态。';
   suggestions: Array<string> = ['连接 WiFi 后可读取更完整的网络信息。'];
   latencyMs: number = 0;
+  jitterMs: number = 0;
+  downloadMbps: number = 0;
+  uploadMbps: number = 0;
+  downloadBytes: number = 0;
+  uploadBytes: number = 0;
+  downloadDurationMs: number = 0;
+  uploadDurationMs: number = 0;
+  testDurationMs: number = 0;
+  testedAt: number = 0;
+  speedNodeName: string = '';
+  speedErrorMessage: string = '';
 }
 
 export class ToolItem {

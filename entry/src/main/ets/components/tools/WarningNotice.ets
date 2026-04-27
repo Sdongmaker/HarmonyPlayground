@@ -15,17 +15,18 @@ export struct WarningNotice {
         .width(26)
         .height(26)
         .textAlign(TextAlign.Center)
-        .backgroundColor('#FFF7E6')
+        .backgroundColor('#17181B')
         .borderRadius(13)
+        .border({ width: 1, color: `${this.accentColor}55` })
 
       Column({ space: 4 }) {
         Text(this.title)
           .fontSize(14)
           .fontWeight(FontWeight.Bold)
-          .fontColor(AppColors.textPrimary)
+          .fontColor('#F3F4F6')
         Text(this.message)
           .fontSize(12)
-          .fontColor(AppColors.textSecondary)
+          .fontColor('#A7ABB4')
           .lineHeight(18)
       }
       .layoutWeight(1)
@@ -33,8 +34,8 @@ export struct WarningNotice {
     }
     .width('100%')
     .padding(14)
-    .backgroundColor(AppColors.surface)
-    .borderRadius(AppRadius.lg)
-    .border({ width: 1, color: `${this.accentColor}33` })
+    .backgroundColor('#25272C')
+    .borderRadius(AppRadius.md)
+    .border({ width: 1, color: `${this.accentColor}44` })
   }
 }

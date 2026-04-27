@@ -32,6 +32,51 @@ export function parseIPv4(value: string): Array<number> {
   return result.length === 4 ? result : [];
 }
 
+function isUsableIPv4(value: string): boolean {
+  const parts = parseIPv4(value);
+  if (parts.length !== 4) {
+    return false;
+  }
+  return value !== '0.0.0.0' && !value.startsWith('127.') && !value.startsWith('169.254.');
+}
+
+function firstIPv4FromNetAddresses(addresses: Array<connection.NetAddress>): string {
+  for (let index = 0; index < addresses.length; index++) {
+    const address = addresses[index].address;
+    if (isUsableIPv4(address)) {
+      return address;
+    }
+  }
+  return '--';
+}
+
+function firstIPv4FromLinkAddresses(addresses: Array<connection.LinkAddress>): string {
+  for (let index = 0; index < addresses.length; index++) {
+    const address = addresses[index].address.address;
+    if (isUsableIPv4(address)) {
+      return address;
+    }
+  }
+  return '--';
+}
+
+function defaultGatewayFromRoutes(routes: Array<connection.RouteInfo>): string {
+  for (let index = 0; index < routes.length; index++) {
+    const route = routes[index];
+    const gateway = route.gateway.address;
+    if (route.hasGateway && route.isDefaultRoute && isUsableIPv4(gateway)) {
+      return gateway;
+    }
+  }
+  for (let index = 0; index < routes.length; index++) {
+    const gateway = routes[index].gateway.address;
+    if (routes[index].hasGateway && isUsableIPv4(gateway)) {
+      return gateway;
+    }
+  }
+  return '--';
+}
+
 export class NetworkInfoService {
   static async hasDefaultNet(): Promise<boolean> {
     try {
@@ -77,9 +122,30 @@ export class NetworkInfoService {
     try {
       const netHandle = await connection.getDefaultNet();
       const capabilities = await connection.getNetCapabilities(netHandle);
-      result.networkType = capabilities.bearerTypes && capabilities.bearerTypes.length > 0 ? '默认网络可用' : '默认网络';
+      const properties = await connection.getConnectionProperties(netHandle);
+      const defaultIp = firstIPv4FromLinkAddresses(properties.linkAddresses);
+      const defaultDns = firstIPv4FromNetAddresses(properties.dnses);
+      const defaultGateway = defaultGatewayFromRoutes(properties.routes);
+
+      if (result.ip === '--' && defaultIp !== '--') {
+        result.ip = defaultIp;
+      }
+      if (result.dns === '--' && defaultDns !== '--') {
+        result.dns = defaultDns;
+      }
+      if (result.gateway === '--' && defaultGateway !== '--') {
+        result.gateway = defaultGateway;
+      }
+      if (!result.isWifiActive && result.ip.startsWith('10.0.2.')) {
+        result.ssid = '模拟器网络';
+        if (result.gateway === '--') {
+          result.gateway = '10.0.2.2';
+        }
+      }
+      const interfaceName = properties.interfaceName.length > 0 ? ` · ${properties.interfaceName}` : '';
+      result.networkType = capabilities.bearerTypes && capabilities.bearerTypes.length > 0 ? `默认网络可用${interfaceName}` : `默认网络${interfaceName}`;
     } catch (error) {
-      result.networkType = '网络能力受限';
+      result.networkType = result.ip !== '--' ? '默认网络可用' : '网络能力受限';
     }
 
     return result;

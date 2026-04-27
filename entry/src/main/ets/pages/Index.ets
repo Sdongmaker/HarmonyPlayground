@@ -1,28 +1,22 @@
-import wifiManager from '@ohos.wifiManager';
 import connection from '@ohos.net.connection';
-import http from '@ohos.net.http';
 import socket from '@ohos.net.socket';
-import router from '@ohos.router';
 import { DiagnosticRecord, DrawerItem, DeviceItem, HealthScore, NavTab, NetworkSnapshot, SettingItem, ToolItem } from '../models/AppModels';
+import { BandwidthProbeProgress, BandwidthProbeResult, LatencyTarget } from '../models/NetworkToolModels';
 import { AppColors } from '../theme/AppTheme';
 import { InfoPill } from '../components/InfoPill';
 import { ScoreCard } from '../components/ScoreCard';
 import { SectionHeader } from '../components/SectionHeader';
 import { ToolCard } from '../components/ToolCard';
+import { HttpProbeService } from '../services/HttpProbeService';
+import { findLatencyTargetByHost, formatLatencyTargetLabel, getDefaultHealthTarget, getHealthTargets } from '../services/LatencyTargetCatalog';
+import { NetworkInfoService } from '../services/NetworkInfoService';
 
-function formatIPv4(address: number): string {
-  if (address <= 0) {
-    return '--';
-  }
-  return `${address & 0xFF}.${(address >> 8) & 0xFF}.${(address >> 16) & 0xFF}.${(address >> 24) & 0xFF}`;
-}
-
-function normalizeText(value: string | undefined): string {
-  if (!value || value.length === 0 || value === '<unknown ssid>') {
-    return '--';
-  }
-  return value.replace(/"/g, '');
-}
+const SPEED_TEST_NODE_NAME = 'Cloudflare Speed';
+const SPEED_TEST_DOWNLOAD_BYTES = 4 * 1024 * 1024;
+const SPEED_TEST_UPLOAD_BYTES = 1024 * 1024;
+const SPEED_TEST_DURATION_MS = 10000;
+const SPEED_TEST_DOWNLOAD_URL = `https://speed.cloudflare.com/__down?bytes=${SPEED_TEST_DOWNLOAD_BYTES}`;
+const SPEED_TEST_UPLOAD_URL = 'https://speed.cloudflare.com/__up';
 
 function parseIPv4(value: string): Array<number> {
   const parts = value.split('.');
@@ -72,7 +66,7 @@ struct Index {
   @State drawerOpen: boolean = false;
   @State settingOpen: boolean = false;
   @State checkState: string = 'idle';
-  @State httpTarget: string = 'cn.bing.com';
+  @State httpTarget: string = getDefaultHealthTarget().host;
   @State tcpPort: number = 443;
   @State autoScanTime: string = '5秒';
   @State roamVibrate: boolean = false;
@@ -84,6 +78,15 @@ struct Index {
   @State snapshot: NetworkSnapshot = new NetworkSnapshot();
   @State score: HealthScore = new HealthScore();
   @State history: Array<DiagnosticRecord> = [];
+  @State liveDownloadMbps: number = 0;
+  @State liveUploadMbps: number = 0;
+  @State liveDownloadBytes: number = 0;
+  @State liveUploadBytes: number = 0;
+  @State speedProgress: number = 0;
+  @State liveElapsedMs: number = 0;
+  @State speedPhase: string = 'idle';
+  @State testingTick: number = 0;
+  private testingTimerId: number = -1;
 
   private tabs: Array<NavTab> = [
     new NavTab('健康', '⌁'),
@@ -91,6 +94,8 @@ struct Index {
     new NavTab('设备', '◎'),
     new NavTab('我的', '◌')
   ];
+
+  private healthTargets: Array<LatencyTarget> = getHealthTargets();
 
   private networkLayerTools: Array<ToolItem> = [
     new ToolItem('Ping', '连通性延迟', '◎', '#1E88E5', true, 'pages/tools/PingToolPage'),
@@ -126,6 +131,19 @@ struct Index {
     new DrawerItem('关于', 'i'),
     new DrawerItem('常见问题', '?')
   ];
+
+  aboutToAppear() {
+    this.refreshInitialNetworkSnapshot();
+  }
+
+  aboutToDisappear() {
+    this.stopTestingTicker();
+  }
+
+  async refreshInitialNetworkSnapshot(): Promise<void> {
+    this.snapshot = await this.readNetworkSnapshot();
+    this.statusMessage = this.snapshot.ip === '--' ? '默认网络信息受限，可点击体检继续检测连通性' : `默认网络 ${this.snapshot.ip} 已就绪`;
+  }
 
   build() {
     Stack({ alignContent: Alignment.Start }) {
@@ -276,11 +294,80 @@ struct Index {
   HealthPage() {
     Column({ space: 18 }) {
       this.NetworkHeroCard()
-      this.CheckButton()
+      this.SpeedTestPanel()
+      this.SpeedReportCard()
       this.ScoreGrid()
       this.DiagnosisCard()
     }
     .width('100%')
+  }
+
+  @Builder
+  HealthTargetSelector() {
+    Column({ space: 10 }) {
+      Row() {
+        Column({ space: 3 }) {
+          Text('当前测速节点')
+            .fontSize(16)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(AppColors.textPrimary)
+          Text(this.getBandwidthTargetLabel())
+            .fontSize(12)
+            .fontColor(AppColors.textSecondary)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+
+        Text('真实带宽')
+          .fontSize(12)
+          .fontColor(AppColors.green)
+          .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+          .backgroundColor('#E5F7EE')
+          .borderRadius(12)
+      }
+      .width('100%')
+
+      Scroll() {
+        Row({ space: 8 }) {
+          Text('Cloudflare')
+            .fontSize(13)
+            .fontWeight(FontWeight.Bold)
+            .fontColor('#FFFFFF')
+            .padding({ left: 12, right: 12, top: 8, bottom: 8 })
+            .backgroundColor(AppColors.primary)
+            .borderRadius(18)
+
+          Text('下载5秒')
+            .fontSize(13)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(AppColors.textSecondary)
+            .padding({ left: 12, right: 12, top: 8, bottom: 8 })
+            .backgroundColor('#F2F6F4')
+            .borderRadius(18)
+            .border({ width: 1, color: '#E1E9E5' })
+
+          Text('上传5秒')
+            .fontSize(13)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(AppColors.textSecondary)
+            .padding({ left: 12, right: 12, top: 8, bottom: 8 })
+            .backgroundColor('#F2F6F4')
+            .borderRadius(18)
+            .border({ width: 1, color: '#E1E9E5' })
+        }
+        .padding({ right: 2 })
+      }
+      .scrollable(ScrollDirection.Horizontal)
+      .scrollBar(BarState.Off)
+      .width('100%')
+    }
+    .width('100%')
+    .padding(16)
+    .backgroundColor(AppColors.surface)
+    .borderRadius(22)
+    .border({ width: 1, color: AppColors.border })
   }
 
   @Builder
@@ -316,7 +403,8 @@ struct Index {
 
       Row({ space: 8 }) {
         InfoPill({ label: this.snapshot.band > 5000 ? '5G' : (this.snapshot.band > 0 ? '2.4G' : '频段 --'), color: AppColors.green })
-        InfoPill({ label: this.snapshot.linkSpeed > 0 ? `${this.snapshot.linkSpeed} Mbps` : '速率 --', color: '#F04F93' })
+        InfoPill({ label: this.getDownloadPillLabel(), color: '#F04F93' })
+        InfoPill({ label: this.getUploadPillLabel(), color: '#20BFC6' })
         InfoPill({ label: `等级 ${this.snapshot.signalLevel}`, color: AppColors.orange })
       }
 
@@ -344,48 +432,415 @@ struct Index {
   }
 
   @Builder
+  SpeedTestPanel() {
+    Column({ space: 14 }) {
+      Row() {
+        Column({ space: 4 }) {
+          Text('带宽测速')
+            .fontSize(20)
+            .fontWeight(FontWeight.Bold)
+            .fontColor('#10251B')
+          Text(this.getBandwidthTargetLabel())
+            .fontSize(12)
+            .fontColor('#6C7771')
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+
+        Text(this.checkState === 'checking' ? this.getSpeedProgressLabel() : '10 秒')
+          .fontSize(12)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(this.checkState === 'checking' ? '#0D6B3F' : '#4A6559')
+          .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+          .backgroundColor(this.checkState === 'checking' ? '#E2F6EA' : '#EEF4F1')
+          .borderRadius(14)
+      }
+      .width('100%')
+
+      this.SpeedPhaseStrip()
+
+      Row({ space: 10 }) {
+        this.SpeedMetricCard('download')
+        this.SpeedMetricCard('upload')
+      }
+      .width('100%')
+      .height(116)
+
+      Column({ space: 8 }) {
+        Progress({ value: this.speedProgress, total: 100, type: ProgressType.Linear })
+          .width('100%')
+          .height(8)
+          .color(this.getSpeedProgressColor())
+          .backgroundColor('#E7EEE9')
+
+        Row() {
+          Text(this.getSpeedPhaseText())
+            .fontSize(12)
+            .fontColor('#65736C')
+            .layoutWeight(1)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          Text(this.getSpeedTransferLabel())
+            .fontSize(12)
+            .fontColor('#8A9590')
+        }
+        .width('100%')
+      }
+      .width('100%')
+
+      Row() {
+        Column({ space: 2 }) {
+          Text(this.checkState === 'checking' ? '测速中' : (this.hasSpeedReport() ? '最近报告可用' : '等待开始'))
+            .fontSize(13)
+            .fontWeight(FontWeight.Bold)
+            .fontColor('#15261D')
+          Text(this.statusMessage)
+            .fontSize(11)
+            .fontColor('#7C8781')
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+
+        Text(this.checkState === 'checking' ? '测试中' : (this.hasSpeedReport() ? '重新测速' : '开始测速'))
+          .fontSize(15)
+          .fontWeight(FontWeight.Bold)
+          .fontColor('#FFFFFF')
+          .height(44)
+          .padding({ left: 18, right: 18 })
+          .textAlign(TextAlign.Center)
+          .backgroundColor(this.checkState === 'checking' ? '#9BB8A9' : '#11884F')
+          .borderRadius(22)
+          .onClick(() => {
+            this.runHealthCheck();
+          })
+      }
+      .width('100%')
+      .padding({ top: 4 })
+    }
+    .width('100%')
+    .padding(18)
+    .backgroundColor('#FFFFFF')
+    .borderRadius(22)
+    .border({ width: 1, color: '#E1E8E4' })
+    .shadow({ radius: 14, color: '#1010251B', offsetY: 4 })
+  }
+
+  @Builder
+  SpeedPhaseStrip() {
+    Row({ space: 6 }) {
+      this.SpeedPhaseChip('延迟', 'latency')
+      this.SpeedPhaseChip('下载', 'download')
+      this.SpeedPhaseChip('上传', 'upload')
+      this.SpeedPhaseChip('报告', 'done')
+    }
+    .width('100%')
+  }
+
+  @Builder
+  SpeedPhaseChip(label: string, phase: string) {
+    Row({ space: 5 }) {
+      Circle()
+        .width(7)
+        .height(7)
+        .fill(this.isSpeedPhaseReached(phase) ? this.getSpeedPhaseColor(phase) : '#C9D2CD')
+      Text(label)
+        .fontSize(12)
+        .fontWeight(this.speedPhase === phase ? FontWeight.Bold : FontWeight.Medium)
+        .fontColor(this.isSpeedPhaseReached(phase) ? '#163024' : '#87918C')
+    }
+    .layoutWeight(1)
+    .height(34)
+    .justifyContent(FlexAlign.Center)
+    .backgroundColor(this.speedPhase === phase ? '#ECF8F1' : '#F6F8F7')
+    .borderRadius(17)
+    .border({ width: 1, color: this.speedPhase === phase ? '#BEE8CF' : '#E8EEEA' })
+  }
+
+  @Builder
+  SpeedMetricCard(kind: string) {
+    Column({ space: 7 }) {
+      Row() {
+        Text(this.getMetricIcon(kind))
+          .fontSize(18)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(this.getMetricColor(kind))
+          .width(30)
+          .height(30)
+          .textAlign(TextAlign.Center)
+          .backgroundColor(this.isMetricActive(kind) ? '#FFFFFF' : '#F2F6F4')
+          .borderRadius(15)
+        Text(this.getMetricLabel(kind))
+          .fontSize(13)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(this.isMetricActive(kind) ? '#FFFFFF' : '#52615A')
+          .layoutWeight(1)
+      }
+      .width('100%')
+
+      Row({ space: 4 }) {
+        Text(this.getMetricSpeed(kind) > 0 ? this.formatSpeedNumber(this.getMetricSpeed(kind)) : '--')
+          .fontSize(31)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(this.isMetricActive(kind) ? '#FFFFFF' : '#13251C')
+          .maxLines(1)
+        Text('Mbps')
+          .fontSize(11)
+          .fontColor(this.isMetricActive(kind) ? '#E8FFF1' : '#87918C')
+          .margin({ top: 13 })
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Top)
+
+      Text(this.getMetricBytes(kind) > 0 ? `已传输 ${this.formatBytes(this.getMetricBytes(kind))}` : '等待采样')
+        .fontSize(11)
+        .fontColor(this.isMetricActive(kind) ? '#E9FFF2' : '#8A9590')
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .width('100%')
+    }
+    .layoutWeight(1)
+    .height('100%')
+    .padding(13)
+    .backgroundColor(this.isMetricActive(kind) ? this.getMetricColor(kind) : '#F8FAF9')
+    .borderRadius(18)
+    .border({ width: 1, color: this.isMetricActive(kind) ? this.getMetricColor(kind) : '#E3EAE6' })
+  }
+
+  @Builder
+  SpeedReportCard() {
+    Column({ space: 14 }) {
+      Row() {
+        Column({ space: 3 }) {
+          Text('测速报告')
+            .fontSize(20)
+            .fontWeight(FontWeight.Bold)
+            .fontColor('#10251B')
+          Text(this.hasSpeedReport() ? this.getReportTimeLabel() : '完成 10 秒测速后生成')
+            .fontSize(12)
+            .fontColor('#7A8580')
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+
+        Text(this.hasSpeedReport() ? this.getSpeedQualityLabel() : '未生成')
+          .fontSize(12)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(this.hasSpeedReport() ? this.getSpeedQualityColor() : '#8A9590')
+          .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+          .backgroundColor(this.hasSpeedReport() ? this.getSpeedQualityTint() : '#EEF3F0')
+          .borderRadius(14)
+      }
+      .width('100%')
+
+      if (this.hasSpeedReport()) {
+        Row({ space: 10 }) {
+          this.ReportPrimaryMetric('下载', this.formatMbps(this.score.downloadMbps), '#F04F93')
+          this.ReportPrimaryMetric('上传', this.formatMbps(this.score.uploadMbps), '#20BFC6')
+        }
+        .width('100%')
+        .height(78)
+
+        Column({ space: 8 }) {
+          Row({ space: 8 }) {
+            this.ReportMetric('延迟', this.formatMs(this.score.latencyMs), 'Ping')
+            this.ReportMetric('抖动', this.formatMs(this.score.jitterMs), 'Jitter')
+          }
+          .width('100%')
+          .height(64)
+          Row({ space: 8 }) {
+            this.ReportMetric('下载数据', this.formatBytes(this.score.downloadBytes), this.formatDuration(this.score.downloadDurationMs))
+            this.ReportMetric('上传数据', this.formatBytes(this.score.uploadBytes), this.formatDuration(this.score.uploadDurationMs))
+          }
+          .width('100%')
+          .height(64)
+        }
+        .width('100%')
+
+        Column({ space: 8 }) {
+          Text('适用场景')
+            .fontSize(14)
+            .fontWeight(FontWeight.Bold)
+            .fontColor('#1A2B22')
+          Row({ space: 8 }) {
+            this.UsagePill('网页浏览', this.score.downloadMbps >= 5)
+            this.UsagePill('视频会议', this.score.downloadMbps >= 10 && this.score.uploadMbps >= 3 && this.score.latencyMs <= 100)
+            this.UsagePill('4K 视频', this.score.downloadMbps >= 25)
+          }
+          .width('100%')
+          Row({ space: 8 }) {
+            this.UsagePill('手游/漫游', this.score.latencyMs > 0 && this.score.latencyMs <= 60 && this.score.jitterMs <= 25)
+            this.UsagePill('大文件上传', this.score.uploadMbps >= 10)
+          }
+          .width('100%')
+        }
+        .width('100%')
+        .padding(12)
+        .backgroundColor('#F7FAF8')
+        .borderRadius(16)
+
+        Text(this.getSpeedReportConclusion())
+          .fontSize(13)
+          .fontColor('#5F6B66')
+          .lineHeight(20)
+          .width('100%')
+      } else {
+        Column({ space: 8 }) {
+          Text('报告会包含下载、上传、延迟、抖动、传输数据量和使用场景判断。')
+            .fontSize(13)
+            .fontColor('#707B75')
+            .lineHeight(20)
+            .width('100%')
+          Text('上传和下载会分开执行，避免两个方向互相抢占带宽。')
+            .fontSize(12)
+            .fontColor('#11884F')
+            .width('100%')
+        }
+        .width('100%')
+        .padding(14)
+        .backgroundColor('#F7FAF8')
+        .borderRadius(16)
+      }
+    }
+    .width('100%')
+    .padding(18)
+    .backgroundColor('#FFFFFF')
+    .borderRadius(22)
+    .border({ width: 1, color: '#E1E8E4' })
+  }
+
+  @Builder
+  ReportPrimaryMetric(label: string, value: string, color: string) {
+    Column({ space: 4 }) {
+      Text(label)
+        .fontSize(12)
+        .fontWeight(FontWeight.Bold)
+        .fontColor('#65736C')
+      Text(value)
+        .fontSize(22)
+        .fontWeight(FontWeight.Bold)
+        .fontColor(color)
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+    }
+    .layoutWeight(1)
+    .height('100%')
+    .justifyContent(FlexAlign.Center)
+    .padding({ left: 12, right: 12 })
+    .backgroundColor('#F8FAF9')
+    .borderRadius(16)
+    .border({ width: 1, color: '#E4ECE7' })
+  }
+
+  @Builder
+  ReportMetric(label: string, value: string, caption: string) {
+    Column({ space: 3 }) {
+      Text(label)
+        .fontSize(11)
+        .fontColor('#8A9590')
+      Text(value)
+        .fontSize(16)
+        .fontWeight(FontWeight.Bold)
+        .fontColor('#15261D')
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+      Text(caption)
+        .fontSize(10)
+        .fontColor('#A1AAA6')
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+    }
+    .layoutWeight(1)
+    .height('100%')
+    .justifyContent(FlexAlign.Center)
+    .padding({ left: 10, right: 10 })
+    .backgroundColor('#FFFFFF')
+    .borderRadius(14)
+    .border({ width: 1, color: '#E8EEEA' })
+  }
+
+  @Builder
+  UsagePill(label: string, ok: boolean) {
+    Row({ space: 5 }) {
+      Text(ok ? '✓' : '!')
+        .fontSize(12)
+        .fontWeight(FontWeight.Bold)
+        .fontColor(ok ? '#11884F' : '#C46B00')
+      Text(label)
+        .fontSize(11)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(ok ? '#224133' : '#78511E')
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+    }
+    .layoutWeight(1)
+    .height(30)
+    .justifyContent(FlexAlign.Center)
+    .padding({ left: 6, right: 6 })
+    .backgroundColor(ok ? '#E9F7EF' : '#FFF5E5')
+    .borderRadius(15)
+  }
+
+  @Builder
   CheckButton() {
     Column({ space: 10 }) {
-      Stack({ alignContent: Alignment.Center }) {
-        Circle()
-          .width(214)
-          .height(214)
-          .fill(Color.Transparent)
-          .stroke('#DCEBE2')
-          .strokeWidth(1)
-        Circle()
-          .width(188)
-          .height(188)
-          .fill(Color.Transparent)
-          .stroke('#BDE8CD')
-          .strokeWidth(1)
-        Circle()
-          .width(162)
-          .height(162)
-          .fill(Color.Transparent)
-          .stroke('#7AD99F')
-          .strokeWidth(1)
-        Column({ space: 8 }) {
-          Text(this.checkState === 'checking' ? '检测中' : (this.checkState === 'success' ? '重新体检' : '开始体检'))
-            .fontSize(30)
-            .fontWeight(FontWeight.Bold)
-            .fontColor('#FFFFFF')
-          Text(this.checkState === 'checking' ? '正在读取网络能力' : '轻触扫描网络健康')
-            .fontSize(12)
-            .fontColor('#E4FFF0')
+      if (this.checkState === 'checking') {
+        Column({ space: 14 }) {
+          this.LiveTestingIcon()
+          Row({ space: 10 }) {
+            this.LiveDownloadBadge()
+            this.LiveUploadBadge()
+          }
+          Text(this.getSpeedPhaseText())
+            .fontSize(13)
+            .fontColor('#5F6B66')
         }
-        .width(146)
-        .height(146)
+        .height(260)
         .justifyContent(FlexAlign.Center)
-        .backgroundColor(this.checkState === 'checking' ? '#36C981' : '#18B96B')
-        .borderRadius(73)
-        .shadow({ radius: 18, color: '#5518B96B', offsetY: 8 })
-        .scale({ x: this.checkState === 'checking' ? 0.96 : 1, y: this.checkState === 'checking' ? 0.96 : 1 })
-        .onClick(() => {
-          this.runHealthCheck();
-        })
+      } else {
+        Stack({ alignContent: Alignment.Center }) {
+          Circle()
+            .width(214)
+            .height(214)
+            .fill(Color.Transparent)
+            .stroke('#DCEBE2')
+            .strokeWidth(1)
+          Circle()
+            .width(188)
+            .height(188)
+            .fill(Color.Transparent)
+            .stroke('#BDE8CD')
+            .strokeWidth(1)
+          Circle()
+            .width(162)
+            .height(162)
+            .fill(Color.Transparent)
+            .stroke('#7AD99F')
+            .strokeWidth(1)
+          Column({ space: 8 }) {
+            Text(this.checkState === 'success' ? '重新体检' : '开始体检')
+              .fontSize(30)
+              .fontWeight(FontWeight.Bold)
+              .fontColor('#FFFFFF')
+            Text('轻触扫描网络健康')
+              .fontSize(12)
+              .fontColor('#E4FFF0')
+          }
+          .width(146)
+          .height(146)
+          .justifyContent(FlexAlign.Center)
+          .backgroundColor('#18B96B')
+          .borderRadius(73)
+          .shadow({ radius: 18, color: '#5518B96B', offsetY: 8 })
+          .onClick(() => {
+            this.runHealthCheck();
+          })
+        }
+        .height(230)
       }
-      .height(230)
 
       Text(this.statusMessage)
         .fontSize(13)
@@ -399,11 +854,93 @@ struct Index {
   }
 
   @Builder
+  LiveTestingIcon() {
+    Stack({ alignContent: Alignment.Center }) {
+      Circle()
+        .width(164)
+        .height(164)
+        .fill('#050505')
+      Circle()
+        .width(70)
+        .height(70)
+        .fill(Color.Transparent)
+        .stroke('#FFFFFF')
+        .strokeWidth(6)
+        .strokeDashArray([3, 7])
+        .rotate({ angle: this.testingTick * 18 })
+        .opacity(0.95)
+      Circle()
+        .width(24)
+        .height(24)
+        .fill('#FFFFFF')
+
+      Circle()
+        .width(54)
+        .height(54)
+        .fill('#8B8B8B')
+        .stroke('#FFFFFF')
+        .strokeWidth(5)
+        .position({ x: 34 + Math.round(Math.cos(this.testingTick * 0.28) * 10), y: 26 + Math.round(Math.sin(this.testingTick * 0.28) * 10) })
+      Circle()
+        .width(54)
+        .height(54)
+        .fill('#8B8B8B')
+        .stroke('#FFFFFF')
+        .strokeWidth(5)
+        .position({ x: 82 + Math.round(Math.cos(this.testingTick * 0.28 + 3.14) * 10), y: 92 + Math.round(Math.sin(this.testingTick * 0.28 + 3.14) * 10) })
+    }
+    .width(164)
+    .height(164)
+    .borderRadius(82)
+    .shadow({ radius: 16, color: '#22000000', offsetY: 6 })
+  }
+
+  @Builder
+  LiveDownloadBadge() {
+    Row({ space: 6 }) {
+      Text('↓')
+        .fontSize(18)
+        .fontWeight(FontWeight.Bold)
+        .fontColor('#F04F93')
+      Text(this.liveDownloadMbps > 0 ? this.formatMbps(this.liveDownloadMbps) : '--')
+        .fontSize(17)
+        .fontWeight(FontWeight.Bold)
+        .fontColor('#17231D')
+    }
+    .width(150)
+    .height(44)
+    .justifyContent(FlexAlign.Center)
+    .backgroundColor('#FFFFFF')
+    .borderRadius(16)
+    .border({ width: 1, color: '#E3EAE6' })
+  }
+
+  @Builder
+  LiveUploadBadge() {
+    Row({ space: 6 }) {
+      Text('↑')
+        .fontSize(18)
+        .fontWeight(FontWeight.Bold)
+        .fontColor('#20BFC6')
+      Text(this.liveUploadMbps > 0 ? this.formatMbps(this.liveUploadMbps) : '--')
+        .fontSize(17)
+        .fontWeight(FontWeight.Bold)
+        .fontColor('#17231D')
+    }
+    .width(150)
+    .height(44)
+    .justifyContent(FlexAlign.Center)
+    .backgroundColor('#FFFFFF')
+    .borderRadius(16)
+    .border({ width: 1, color: '#E3EAE6' })
+  }
+
+  @Builder
   ScoreGrid() {
     Column({ space: 10 }) {
       Row({ space: 10 }) {
         ScoreCard({ label: '网络', value: this.score.networkScore, color: AppColors.green, hint: '默认网络与连通状态' })
-        ScoreCard({ label: '速度', value: this.score.speedScore, color: AppColors.blue, hint: 'HTTP 响应与延迟表现' })
+        ScoreCard({ label: '速度', value: this.score.speedScore, color: AppColors.blue, hint: '下载/上传带宽吞吐' })
       }
       .width('100%')
       .height(96)
@@ -434,6 +971,12 @@ struct Index {
           .backgroundColor(this.checkState === 'error' ? '#FDECEC' : '#E8F6EE')
           .borderRadius(12)
       }
+      Text(this.getBandwidthSummaryLabel())
+        .fontSize(12)
+        .fontColor('#20BFC6')
+        .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+        .backgroundColor('#E8FBFC')
+        .borderRadius(12)
       Text(this.score.summary)
         .fontSize(14)
         .fontColor('#66716C')
@@ -460,7 +1003,7 @@ struct Index {
 
   @Builder
   ToolsPage() {
-    Column({ space: 18 }) {
+    Column({ space: 14 }) {
       this.ToolsIntroCard()
       this.ToolResultCard()
       this.ToolSection('网络层工具', '定位链路、端口与局域网问题', this.networkLayerTools)
@@ -526,7 +1069,7 @@ struct Index {
       .layoutWeight(1)
       .alignItems(HorizontalAlign.Start)
 
-      Text('9')
+      Text(`${this.networkLayerTools.length + this.appLayerTools.length + this.systemTools.length}`)
         .fontSize(23)
         .fontWeight(FontWeight.Bold)
         .fontColor('#0D6B3F')
@@ -545,7 +1088,7 @@ struct Index {
 
   @Builder
   ToolSection(title: string, caption: string, items: Array<ToolItem>) {
-    Column({ space: 10 }) {
+    Column({ space: 8 }) {
       Row() {
         Column({ space: 2 }) {
           Text(title)
@@ -572,22 +1115,24 @@ struct Index {
 
       Column({ space: 8 }) {
         ForEach(this.getToolRowIndexes(items.length), (rowIndex: number) => {
-          Row({ space: 10 }) {
+          Row({ space: 8 }) {
             ForEach([0, 1], (columnIndex: number) => {
               if (rowIndex * 2 + columnIndex < items.length) {
                 ToolCard({ item: items[rowIndex * 2 + columnIndex] })
+                  .layoutWeight(1)
+                  .height('100%')
                   .onClick(() => {
                     this.openTool(items[rowIndex * 2 + columnIndex]);
                   })
               } else {
                 Blank()
                   .layoutWeight(1)
-                  .height(88)
+                  .height(78)
               }
             }, (columnIndex: number) => `${rowIndex}-${columnIndex}`)
           }
           .width('100%')
-          .height(88)
+          .height(78)
         }, (rowIndex: number) => rowIndex.toString())
       }
       .width('100%')
@@ -595,12 +1140,12 @@ struct Index {
     .width('100%')
   }
 
-  openTool(item: ToolItem): void {
+  async openTool(item: ToolItem): Promise<void> {
     if (!item.available || item.route.length === 0) {
       return;
     }
     try {
-      router.pushUrl({ url: item.route });
+      await this.getUIContext().getRouter().pushUrl({ url: item.route });
     } catch (error) {
       this.toolResultTitle = '页面跳转失败';
       this.toolResultStatus = '请检查页面注册配置';
@@ -609,16 +1154,12 @@ struct Index {
   }
 
   getToolRowIndexes(length: number): Array<number> {
-    if (length > 6) {
-      return [0, 1, 2, 3];
+    const rows: Array<number> = [];
+    const rowCount: number = Math.ceil(length / 2);
+    for (let index = 0; index < rowCount; index++) {
+      rows.push(index);
     }
-    if (length > 4) {
-      return [0, 1, 2];
-    }
-    if (length > 2) {
-      return [0, 1];
-    }
-    return [0];
+    return rows.length > 0 ? rows : [0];
   }
 
   @Builder
@@ -844,7 +1385,7 @@ struct Index {
       Scroll() {
         Column({ space: 0 }) {
           this.SettingRow(new SettingItem('设置自动扫描时间', this.autoScanTime), 'autoScanTime')
-          this.SettingRow(new SettingItem('HTTP 测试', this.httpTarget), 'httpTarget')
+          this.SettingRow(new SettingItem('诊断目标', this.getHttpTargetLabel()), 'httpTarget')
           this.SettingSwitchRow('漫游震动开关')
           Divider().height(10).color('#F2F4F3')
           this.SettingRow(new SettingItem('隐私说明', '仅本机诊断'), '')
@@ -1129,6 +1670,24 @@ struct Index {
     .borderRadius(18)
   }
 
+  getSelectedHealthTarget(): LatencyTarget {
+    const target = findLatencyTargetByHost(this.httpTarget);
+    return target ? target : new LatencyTarget('自定义', this.httpTarget, this.httpTarget);
+  }
+
+  getHttpTargetLabel(): string {
+    return formatLatencyTargetLabel(this.getSelectedHealthTarget());
+  }
+
+  selectHttpTarget(target: LatencyTarget): void {
+    if (this.httpTarget === target.host) {
+      return;
+    }
+    this.httpTarget = target.host;
+    this.statusMessage = `已选择诊断目标：${target.name}`;
+    this.addHistory('诊断目标', `切换为 ${formatLatencyTargetLabel(target)}`, '已保存');
+  }
+
   getOnlineDeviceCount(): number {
     let count = 0;
     this.devices.forEach((item: DeviceItem) => {
@@ -1180,10 +1739,15 @@ struct Index {
   }
 
   cycleHttpTarget(): void {
-    const options: Array<string> = ['cn.bing.com', 'www.baidu.com', 'www.huawei.com'];
-    const currentIndex = options.indexOf(this.httpTarget);
-    this.httpTarget = options[(currentIndex + 1) % options.length];
-    this.addHistory('设置更新', `HTTP 测试目标切换为 ${this.httpTarget}`, '已保存');
+    let currentIndex = -1;
+    for (let index = 0; index < this.healthTargets.length; index++) {
+      if (this.healthTargets[index].host === this.httpTarget) {
+        currentIndex = index;
+      }
+    }
+    const nextTarget = this.healthTargets[(currentIndex + 1) % this.healthTargets.length];
+    this.httpTarget = nextTarget.host;
+    this.addHistory('设置更新', `诊断目标切换为 ${formatLatencyTargetLabel(nextTarget)}`, '已保存');
   }
 
   async refreshDevices(): Promise<void> {
@@ -1510,128 +2074,452 @@ struct Index {
     return '一键体检当前网络健康';
   }
 
+  formatBytes(bytes: number): string {
+    if (bytes >= 1024 * 1024) {
+      const mb = bytes / 1024 / 1024;
+      return `${mb % 1 === 0 ? mb.toFixed(0) : mb.toFixed(1)} MB`;
+    }
+    if (bytes >= 1024) {
+      const kb = bytes / 1024;
+      return `${kb % 1 === 0 ? kb.toFixed(0) : kb.toFixed(1)} KB`;
+    }
+    return `${bytes} B`;
+  }
+
+  formatMbps(value: number): string {
+    if (value <= 0) {
+      return '--';
+    }
+    if (value >= 100) {
+      return `${Math.round(value)} Mbps`;
+    }
+    if (value >= 10) {
+      return `${value.toFixed(1)} Mbps`;
+    }
+    return `${value.toFixed(2)} Mbps`;
+  }
+
+  getBandwidthTargetLabel(): string {
+    return `${SPEED_TEST_NODE_NAME} · 下载与上传分阶段真实测速`;
+  }
+
+  getBandwidthSummaryLabel(): string {
+    if (this.score.downloadMbps <= 0 && this.score.uploadMbps <= 0) {
+      return '下载 -- / 上传 --';
+    }
+    return `下载 ${this.formatMbps(this.score.downloadMbps)} / 上传 ${this.formatMbps(this.score.uploadMbps)}`;
+  }
+
+  getCurrentDownloadMbps(): number {
+    return this.checkState === 'checking' ? this.liveDownloadMbps : this.score.downloadMbps;
+  }
+
+  getCurrentUploadMbps(): number {
+    return this.checkState === 'checking' ? this.liveUploadMbps : this.score.uploadMbps;
+  }
+
+  getCurrentDownloadBytes(): number {
+    return this.checkState === 'checking' ? this.liveDownloadBytes : this.score.downloadBytes;
+  }
+
+  getCurrentUploadBytes(): number {
+    return this.checkState === 'checking' ? this.liveUploadBytes : this.score.uploadBytes;
+  }
+
+  getMetricLabel(kind: string): string {
+    return kind === 'download' ? '下载' : '上传';
+  }
+
+  getMetricIcon(kind: string): string {
+    return kind === 'download' ? '↓' : '↑';
+  }
+
+  getMetricColor(kind: string): string {
+    return kind === 'download' ? '#F04F93' : '#20BFC6';
+  }
+
+  getMetricSpeed(kind: string): number {
+    return kind === 'download' ? this.getCurrentDownloadMbps() : this.getCurrentUploadMbps();
+  }
+
+  getMetricBytes(kind: string): number {
+    return kind === 'download' ? this.getCurrentDownloadBytes() : this.getCurrentUploadBytes();
+  }
+
+  isMetricActive(kind: string): boolean {
+    return this.speedPhase === kind;
+  }
+
+  getDownloadPillLabel(): string {
+    const value = this.getCurrentDownloadMbps();
+    return value > 0 ? `↓ ${this.formatMbps(value)}` : '下载 --';
+  }
+
+  getUploadPillLabel(): string {
+    const value = this.getCurrentUploadMbps();
+    return value > 0 ? `↑ ${this.formatMbps(value)}` : '上传 --';
+  }
+
+  formatSpeedNumber(value: number): string {
+    if (value <= 0) {
+      return '--';
+    }
+    if (value >= 100) {
+      return Math.round(value).toString();
+    }
+    if (value >= 10) {
+      return value.toFixed(1);
+    }
+    return value.toFixed(2);
+  }
+
+  formatMs(value: number): string {
+    return value > 0 ? `${value}ms` : '--';
+  }
+
+  formatDuration(value: number): string {
+    if (value <= 0) {
+      return '--';
+    }
+    const seconds = value / 1000;
+    return `${seconds.toFixed(1)}秒`;
+  }
+
+  hasSpeedReport(): boolean {
+    return this.score.testedAt > 0 || this.score.downloadMbps > 0 || this.score.uploadMbps > 0 || this.score.speedErrorMessage.length > 0;
+  }
+
+  getReportTimeLabel(): string {
+    if (!this.hasSpeedReport()) {
+      return '完成 10 秒测速后生成';
+    }
+    const date = new Date(this.score.testedAt > 0 ? this.score.testedAt : Date.now());
+    const hour = date.getHours().toString().padStart(2, '0');
+    const minute = date.getMinutes().toString().padStart(2, '0');
+    return `${hour}:${minute} · 实测 ${this.formatDuration(this.score.testDurationMs)}`;
+  }
+
+  getSpeedQualityLabel(): string {
+    const download = this.score.downloadMbps;
+    const upload = this.score.uploadMbps;
+    const latency = this.score.latencyMs;
+    const jitter = this.score.jitterMs;
+    if (download >= 100 && upload >= 30 && (latency === 0 || latency <= 40) && jitter <= 20) {
+      return '优秀';
+    }
+    if (download >= 50 && upload >= 10 && (latency === 0 || latency <= 80) && jitter <= 40) {
+      return '良好';
+    }
+    if (download >= 10 && upload >= 3) {
+      return '一般';
+    }
+    if (download > 0 || upload > 0) {
+      return '偏弱';
+    }
+    return '失败';
+  }
+
+  getSpeedQualityColor(): string {
+    const label = this.getSpeedQualityLabel();
+    if (label === '优秀' || label === '良好') {
+      return '#11884F';
+    }
+    if (label === '一般') {
+      return '#B57900';
+    }
+    return '#D94B4B';
+  }
+
+  getSpeedQualityTint(): string {
+    const label = this.getSpeedQualityLabel();
+    if (label === '优秀' || label === '良好') {
+      return '#E5F6ED';
+    }
+    if (label === '一般') {
+      return '#FFF3D6';
+    }
+    return '#FDECEC';
+  }
+
+  getSpeedReportConclusion(): string {
+    if (this.score.downloadMbps <= 0 && this.score.uploadMbps <= 0) {
+      return this.score.speedErrorMessage.length > 0 ? this.score.speedErrorMessage : '本次未获得有效上传/下载结果，请检查网络出口、代理或测速节点可达性。';
+    }
+    const quality = this.getSpeedQualityLabel();
+    const latencyText = this.score.latencyMs > 0 ? `延迟 ${this.score.latencyMs}ms` : '延迟未采样';
+    const jitterText = this.score.jitterMs > 0 ? `抖动 ${this.score.jitterMs}ms` : '抖动较低或样本不足';
+    if (quality === '优秀' || quality === '良好') {
+      return `本次下载 ${this.formatMbps(this.score.downloadMbps)}、上传 ${this.formatMbps(this.score.uploadMbps)}，${latencyText}，${jitterText}。日常浏览、会议和高清视频场景表现稳定。`;
+    }
+    if (quality === '一般') {
+      return `本次下载 ${this.formatMbps(this.score.downloadMbps)}、上传 ${this.formatMbps(this.score.uploadMbps)}，${latencyText}，${jitterText}。可满足基础使用，高峰期建议复测。`;
+    }
+    return `本次带宽偏弱：下载 ${this.formatMbps(this.score.downloadMbps)}、上传 ${this.formatMbps(this.score.uploadMbps)}。建议切换网络、靠近路由器，或关闭代理后再次测速。`;
+  }
+
+  getSpeedProgressLabel(): string {
+    return `${Math.round(this.speedProgress)}% · ${this.formatDuration(this.liveElapsedMs)}`;
+  }
+
+  getSpeedTransferLabel(): string {
+    if (this.speedPhase === 'download') {
+      return `下行 ${this.formatBytes(this.liveDownloadBytes)}`;
+    }
+    if (this.speedPhase === 'upload') {
+      return `上行 ${this.formatBytes(this.liveUploadBytes)}`;
+    }
+    if (this.speedPhase === 'done') {
+      return '报告已生成';
+    }
+    return '连接节点';
+  }
+
+  getSpeedProgressColor(): string {
+    if (this.speedPhase === 'upload') {
+      return '#20BFC6';
+    }
+    if (this.speedPhase === 'download') {
+      return '#F04F93';
+    }
+    return '#11884F';
+  }
+
+  getSpeedPhaseColor(phase: string): string {
+    if (phase === 'download') {
+      return '#F04F93';
+    }
+    if (phase === 'upload') {
+      return '#20BFC6';
+    }
+    if (phase === 'done') {
+      return '#11884F';
+    }
+    return '#4F7DF0';
+  }
+
+  getSpeedPhaseOrder(phase: string): number {
+    if (phase === 'latency') {
+      return 1;
+    }
+    if (phase === 'download') {
+      return 2;
+    }
+    if (phase === 'upload') {
+      return 3;
+    }
+    if (phase === 'done') {
+      return 4;
+    }
+    return 0;
+  }
+
+  isSpeedPhaseReached(phase: string): boolean {
+    if (this.hasSpeedReport() && this.checkState !== 'checking') {
+      return true;
+    }
+    return this.getSpeedPhaseOrder(this.speedPhase) >= this.getSpeedPhaseOrder(phase);
+  }
+
+  getSpeedPhaseText(): string {
+    if (this.speedPhase === 'latency') {
+      return '正在连接测速节点并采样延迟';
+    }
+    if (this.speedPhase === 'download') {
+      return '下载阶段：正在测下行吞吐';
+    }
+    if (this.speedPhase === 'upload') {
+      return '上传阶段：下行已锁定，正在测上行吞吐';
+    }
+    if (this.speedPhase === 'done') {
+      return '测速完成，报告已生成';
+    }
+    return '点击开始后进行 10 秒分阶段测速';
+  }
+
+  resetLiveSpeed(): void {
+    this.liveDownloadMbps = 0;
+    this.liveUploadMbps = 0;
+    this.liveDownloadBytes = 0;
+    this.liveUploadBytes = 0;
+    this.speedProgress = 0;
+    this.liveElapsedMs = 0;
+    this.speedPhase = 'latency';
+  }
+
+  startTestingTicker(): void {
+    this.stopTestingTicker();
+    this.testingTick = 0;
+    this.testingTimerId = setInterval(() => {
+      this.testingTick = (this.testingTick + 1) % 360;
+    }, 120);
+  }
+
+  stopTestingTicker(): void {
+    if (this.testingTimerId >= 0) {
+      clearInterval(this.testingTimerId);
+      this.testingTimerId = -1;
+    }
+  }
+
+  applyBandwidthProgress(progress: BandwidthProbeProgress): void {
+    this.speedPhase = progress.phase;
+    this.speedProgress = progress.progress;
+    this.liveElapsedMs = progress.elapsedMs;
+    this.liveDownloadBytes = progress.downloadBytes;
+    this.liveUploadBytes = progress.uploadBytes;
+    if (progress.downloadMbps > 0) {
+      this.liveDownloadMbps = progress.downloadMbps;
+    }
+    if (progress.uploadMbps > 0) {
+      this.liveUploadMbps = progress.uploadMbps;
+    }
+    if (progress.phase === 'download' && progress.downloadMbps > 0) {
+      this.statusMessage = `下载测速中：${this.formatMbps(progress.downloadMbps)}`;
+    } else if (progress.phase === 'upload' && progress.uploadMbps > 0) {
+      this.statusMessage = `上传测速中：${this.formatMbps(progress.uploadMbps)}`;
+    } else if (progress.phase === 'latency') {
+      this.statusMessage = `正在连接 ${SPEED_TEST_NODE_NAME}...`;
+    } else if (progress.phase === 'done') {
+      this.statusMessage = `测速完成：${this.getBandwidthSummaryLabel()}`;
+    }
+  }
+
+  calculateBandwidthScore(downloadMbps: number, uploadMbps: number): number {
+    if (downloadMbps <= 0 && uploadMbps <= 0) {
+      return -1;
+    }
+
+    const downloadScore = downloadMbps >= 100 ? 96 : (downloadMbps >= 50 ? 88 : (downloadMbps >= 20 ? 76 : (downloadMbps >= 5 ? 62 : 45)));
+    const uploadScore = uploadMbps >= 30 ? 96 : (uploadMbps >= 10 ? 84 : (uploadMbps >= 3 ? 68 : (uploadMbps > 0 ? 52 : 0)));
+
+    if (downloadMbps > 0 && uploadMbps > 0) {
+      return Math.round(downloadScore * 0.7 + uploadScore * 0.3);
+    }
+    if (downloadMbps > 0) {
+      return Math.min(downloadScore, 65);
+    }
+    return Math.min(uploadScore, 60);
+  }
+
   async runHealthCheck(): Promise<void> {
     if (this.checkState === 'checking') {
       return;
     }
     this.checkState = 'checking';
-    this.statusMessage = '正在读取 WiFi 与网络能力...';
+    this.statusMessage = '正在读取网络信息...';
     this.score = new HealthScore();
+    this.resetLiveSpeed();
+    this.startTestingTicker();
 
+    let nextSnapshot: NetworkSnapshot = new NetworkSnapshot();
+    let snapshotLimited: boolean = false;
     try {
-      const nextSnapshot: NetworkSnapshot = await this.readNetworkSnapshot();
-      const nextScore: HealthScore = await this.calculateHealthScore(nextSnapshot);
-      this.snapshot = nextSnapshot;
-      this.score = nextScore;
-      this.checkState = nextSnapshot.isWifiActive ? 'success' : 'noWifi';
-      this.statusMessage = nextSnapshot.isWifiActive ? '体检完成，已生成网络建议' : '未连接 WiFi，部分能力受限';
-      this.addHistory('网络体检', nextScore.summary, this.checkState === 'success' ? '完成' : '受限');
+      nextSnapshot = await this.readNetworkSnapshot();
     } catch (error) {
-      this.checkState = 'permissionLimited';
-      this.statusMessage = '权限或设备能力受限，已进入降级模式';
-      const fallbackScore: HealthScore = new HealthScore();
-      fallbackScore.networkScore = 60;
-      fallbackScore.speedScore = -1;
-      fallbackScore.signalScore = -1;
-      fallbackScore.deviceScore = 70;
-      fallbackScore.summary = '当前无法完整读取 WiFi 信息，但仍可进行 HTTP 连通性测试。';
-      fallbackScore.suggestions = ['请确认已授予 WiFi/位置权限。', '模拟器或部分设备可能不支持完整 WiFi 能力。'];
-      this.score = fallbackScore;
-      this.addHistory('网络体检', fallbackScore.summary, '受限');
+      snapshotLimited = true;
+      nextSnapshot.ssid = 'WiFi 信息受限';
+      nextSnapshot.networkType = '网络能力受限';
+      nextSnapshot.isWifiActive = false;
+    }
+
+    this.snapshot = nextSnapshot;
+    this.statusMessage = `正在进行 ${SPEED_TEST_NODE_NAME} 10 秒测速...`;
+    try {
+      const nextScore: HealthScore = await this.calculateHealthScore(nextSnapshot);
+      this.score = nextScore;
+      this.liveDownloadMbps = nextScore.downloadMbps;
+      this.liveUploadMbps = nextScore.uploadMbps;
+      this.liveDownloadBytes = nextScore.downloadBytes;
+      this.liveUploadBytes = nextScore.uploadBytes;
+      this.liveElapsedMs = nextScore.testDurationMs;
+      this.speedProgress = 100;
+      this.speedPhase = 'done';
+
+      if (nextScore.downloadMbps > 0 || nextScore.uploadMbps > 0) {
+        this.checkState = nextSnapshot.isWifiActive ? 'success' : (snapshotLimited ? 'permissionLimited' : 'noWifi');
+        this.statusMessage = snapshotLimited ? `网络信息受限，测速完成：${this.getBandwidthSummaryLabel()}` : `测速完成：${this.getBandwidthSummaryLabel()}`;
+        this.addHistory('网络体检', nextScore.summary, this.checkState === 'success' ? '完成' : '受限');
+      } else {
+        this.checkState = snapshotLimited ? 'permissionLimited' : 'error';
+        this.statusMessage = snapshotLimited ? `网络信息受限，${SPEED_TEST_NODE_NAME} 测速失败` : `${SPEED_TEST_NODE_NAME} 上传/下载测速失败，请检查网络或代理`;
+        this.addHistory('网络体检', nextScore.summary, '测速失败');
+      }
+    } catch (error) {
+      this.checkState = 'error';
+      this.statusMessage = `${SPEED_TEST_NODE_NAME} 测速异常，请检查网络或代理`;
+      this.addHistory('网络体检', '上传/下载测速异常，未能完成真实传输。', '测速失败');
+    } finally {
+      this.stopTestingTicker();
     }
   }
 
   async readNetworkSnapshot(): Promise<NetworkSnapshot> {
-    const result: NetworkSnapshot = new NetworkSnapshot();
-    try {
-      result.isWifiActive = wifiManager.isWifiActive();
-    } catch (error) {
-      result.isWifiActive = false;
-    }
-
-    if (result.isWifiActive) {
-      try {
-        const linkedInfo = await wifiManager.getLinkedInfo();
-        result.ssid = normalizeText(linkedInfo.ssid);
-        result.bssid = normalizeText(linkedInfo.bssid);
-        result.rssi = linkedInfo.rssi ? linkedInfo.rssi : 0;
-        result.band = linkedInfo.band ? linkedInfo.band : 0;
-        result.linkSpeed = linkedInfo.linkSpeed ? linkedInfo.linkSpeed : 0;
-        result.signalLevel = wifiManager.getSignalLevel(result.rssi, result.band);
-      } catch (error) {
-        result.ssid = 'WiFi 信息受限';
-      }
-
-      try {
-        const ipInfo = wifiManager.getIpInfo();
-        result.ip = formatIPv4(ipInfo.ipAddress);
-        result.gateway = formatIPv4(ipInfo.gateway);
-        if (ipInfo.primaryDns) {
-          result.dns = formatIPv4(ipInfo.primaryDns);
-        }
-      } catch (error) {
-        result.ip = '--';
-      }
-    }
-
-    try {
-      const netHandle = await connection.getDefaultNet();
-      const capabilities = await connection.getNetCapabilities(netHandle);
-      result.networkType = capabilities.bearerTypes && capabilities.bearerTypes.length > 0 ? '默认网络可用' : '默认网络';
-    } catch (error) {
-      result.networkType = '网络能力受限';
-    }
-
-    return result;
+    return NetworkInfoService.readNetworkSnapshot();
   }
 
   async calculateHealthScore(snapshot: NetworkSnapshot): Promise<HealthScore> {
     const result: HealthScore = new HealthScore();
-    const latency: number = await this.measureHttpLatency();
-    result.latencyMs = latency;
+    const target = this.getSelectedHealthTarget();
+    const bandwidth: BandwidthProbeResult = await this.measureBandwidth();
+    result.latencyMs = bandwidth.latencyMs;
+    result.jitterMs = bandwidth.jitterMs;
+    result.downloadMbps = bandwidth.downloadMbps;
+    result.uploadMbps = bandwidth.uploadMbps;
+    result.downloadBytes = bandwidth.downloadBytes;
+    result.uploadBytes = bandwidth.uploadBytes;
+    result.downloadDurationMs = bandwidth.downloadDurationMs;
+    result.uploadDurationMs = bandwidth.uploadDurationMs;
+    result.testDurationMs = bandwidth.testDurationMs;
+    result.testedAt = bandwidth.testedAt;
+    result.speedNodeName = bandwidth.nodeName;
+    result.speedErrorMessage = bandwidth.errorMessage;
+    const speedScore: number = this.calculateBandwidthScore(bandwidth.downloadMbps, bandwidth.uploadMbps);
+    const hasSpeed: boolean = bandwidth.downloadSuccess || bandwidth.uploadSuccess;
 
     if (!snapshot.isWifiActive) {
-      result.networkScore = 40;
-      result.speedScore = latency > 0 ? 55 : -1;
+      result.networkScore = hasSpeed ? 58 : 40;
+      result.speedScore = speedScore;
       result.signalScore = -1;
       result.deviceScore = 70;
-      result.summary = '当前没有可用 WiFi 连接，已保留基础连通性检测能力。';
-      result.suggestions = ['请连接 WiFi 后重新体检。', '也可以在设置中修改 HTTP 测试目标。'];
+      result.summary = hasSpeed ? `WiFi 信息不可用或未连接，但已通过 ${bandwidth.nodeName} 完成真实带宽测速：下载 ${this.formatMbps(bandwidth.downloadMbps)}，上传 ${this.formatMbps(bandwidth.uploadMbps)}，延迟 ${this.formatMs(bandwidth.latencyMs)}。` : `当前无法读取 WiFi 信息，${bandwidth.nodeName} 上传/下载测速也未成功。`;
+      result.suggestions = hasSpeed ? [
+        '模拟器或权限受限时 WiFi 字段可能显示为空，带宽结果来自默认网络出口。',
+        bandwidth.uploadSuccess && bandwidth.downloadSuccess ? '上传和下载已分阶段完成真实 HTTP 传输，可在真机网络下再次对比。' : '单项测速失败时，多半是测速节点、代理出口或网络策略限制。'
+      ] : ['请确认默认网络可访问当前测速节点。', '如果模拟器使用代理网络，建议真机复测上传/下载带宽。'];
       return result;
     }
 
     const signalScore: number = snapshot.rssi >= -50 ? 95 : (snapshot.rssi >= -60 ? 86 : (snapshot.rssi >= -70 ? 72 : 55));
-    const speedScore: number = latency <= 0 ? 70 : (latency < 180 ? 92 : (latency < 500 ? 78 : 58));
     result.signalScore = signalScore;
     result.speedScore = speedScore;
-    result.networkScore = Math.round((signalScore + speedScore) / 2);
+    result.networkScore = Math.round((signalScore + (speedScore > 0 ? speedScore : 55)) / 2);
     result.deviceScore = 82;
-    result.summary = `已连接 ${snapshot.ssid}，信号 ${snapshot.rssi} dBm，连通性延迟约 ${latency > 0 ? latency + 'ms' : '未知'}。`;
+    result.summary = `已连接 ${snapshot.ssid}，测速节点 ${bandwidth.nodeName}，下载 ${this.formatMbps(bandwidth.downloadMbps)}，上传 ${this.formatMbps(bandwidth.uploadMbps)}，延迟 ${this.formatMs(bandwidth.latencyMs)}，抖动 ${this.formatMs(bandwidth.jitterMs)}。`;
     result.suggestions = [
       signalScore < 70 ? '信号偏弱，建议靠近路由器或检查 AP 覆盖。' : '信号质量良好，可继续观察漫游稳定性。',
-      speedScore < 70 ? 'HTTP 响应偏慢，建议检查 DNS 或网关负载。' : '连通性表现稳定，适合进行进一步测速。',
+      speedScore < 70 ? '上传/下载带宽偏低，可切换网络或在真机上对比测速。' : '上传/下载吞吐表现稳定，可继续观察高峰期波动。',
+      bandwidth.errorMessage.length > 0 ? bandwidth.errorMessage : `连通性诊断目标仍为 ${target.name}，可在设置里切换 DNS/TCP/HTTP 工具目标。`,
       '若需要周边 WiFi 信道分析，请授予相关权限并在真机上测试。'
     ];
     return result;
   }
 
   async measureHttpLatency(): Promise<number> {
-    const request = http.createHttp();
-    const startedAt: number = Date.now();
-    try {
-      await request.request(`https://${this.httpTarget}`, {
-        method: http.RequestMethod.HEAD,
-        connectTimeout: 3000,
-        readTimeout: 3000
-      });
-      request.destroy();
-      return Date.now() - startedAt;
-    } catch (error) {
-      try {
-        request.destroy();
-      } catch (destroyError) {
-      }
-      return 0;
-    }
+    return HttpProbeService.measureLatency(this.httpTarget, 3000);
+  }
+
+  async measureBandwidth(): Promise<BandwidthProbeResult> {
+    return HttpProbeService.measureBandwidth(
+      SPEED_TEST_NODE_NAME,
+      SPEED_TEST_DOWNLOAD_URL,
+      SPEED_TEST_UPLOAD_URL,
+      SPEED_TEST_DOWNLOAD_BYTES,
+      SPEED_TEST_UPLOAD_BYTES,
+      20000,
+      (progress: BandwidthProbeProgress) => {
+        this.applyBandwidthProgress(progress);
+      },
+      SPEED_TEST_DURATION_MS
+    );
   }
 }

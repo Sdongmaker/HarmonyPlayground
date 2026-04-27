@@ -100,6 +100,38 @@ export class HttpProbeResult {
   errorMessage: string = '';
 }
 
+export class BandwidthProbeResult {
+  nodeName: string = '';
+  downloadUrl: string = '';
+  uploadUrl: string = '';
+  latencyMs: number = 0;
+  jitterMs: number = 0;
+  latencySamples: Array<number> = [];
+  downloadBytes: number = 0;
+  downloadDurationMs: number = 0;
+  downloadMbps: number = 0;
+  uploadBytes: number = 0;
+  uploadDurationMs: number = 0;
+  uploadMbps: number = 0;
+  testDurationMs: number = 0;
+  testedAt: number = 0;
+  downloadSuccess: boolean = false;
+  uploadSuccess: boolean = false;
+  errorMessage: string = '';
+}
+
+export class BandwidthProbeProgress {
+  phase: string = 'idle';
+  progress: number = 0;
+  elapsedMs: number = 0;
+  downloadBytes: number = 0;
+  downloadDurationMs: number = 0;
+  downloadMbps: number = 0;
+  uploadBytes: number = 0;
+  uploadDurationMs: number = 0;
+  uploadMbps: number = 0;
+}
+
 export class PingProbeResult {
   sequence: number = 0;
   target: string = '';

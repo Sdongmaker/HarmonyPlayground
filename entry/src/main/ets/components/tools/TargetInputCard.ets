@@ -9,44 +9,73 @@ export struct TargetInputCard {
   @Link port: string;
 
   build() {
-    Column({ space: 10 }) {
-      Text(this.title)
-        .fontSize(16)
-        .fontWeight(FontWeight.Bold)
-        .fontColor(AppColors.textPrimary)
-        .width('100%')
-
-      TextInput({ placeholder: this.placeholder, text: this.target })
-        .height(44)
-        .fontSize(15)
-        .fontColor(AppColors.textPrimary)
-        .placeholderColor(AppColors.textTertiary)
-        .backgroundColor(AppColors.background)
-        .borderRadius(AppRadius.md)
-        .padding({ left: 12, right: 12 })
-        .onChange((value: string) => {
-          this.target = value;
-        })
-
-      if (this.showPort) {
-        TextInput({ placeholder: '端口，例如 443', text: this.port })
-          .height(44)
+    Column({ space: 12 }) {
+      Row() {
+        Text(this.title)
           .fontSize(15)
-          .fontColor(AppColors.textPrimary)
-          .placeholderColor(AppColors.textTertiary)
-          .backgroundColor(AppColors.background)
-          .borderRadius(AppRadius.md)
-          .padding({ left: 12, right: 12 })
-          .type(InputType.Number)
-          .onChange((value: string) => {
-            this.port = value;
-          })
+          .fontWeight(FontWeight.Bold)
+          .fontColor('#F3F4F6')
+          .layoutWeight(1)
+        Text('TARGET')
+          .fontSize(10)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(this.showPort ? '#8F949D' : AppColors.textTertiary)
       }
+      .width('100%')
+
+      Row({ space: 8 }) {
+        TextInput({ placeholder: this.placeholder, text: this.target })
+          .height(50)
+          .fontSize(16)
+          .fontColor('#F7F8FA')
+          .placeholderColor('#6F747D')
+          .backgroundColor('#151619')
+          .borderRadius(12)
+          .padding({ left: 12, right: 12 })
+          .border({ width: 1, color: '#34363C' })
+          .layoutWeight(1)
+          .onChange((value: string) => {
+            this.target = value;
+          })
+
+        if (this.target.length > 0) {
+          Text('×')
+            .fontSize(18)
+            .fontColor('#CDD1D7')
+            .width(42)
+            .height(50)
+            .textAlign(TextAlign.Center)
+            .backgroundColor('#151619')
+            .borderRadius(12)
+            .border({ width: 1, color: '#34363C' })
+            .onClick(() => {
+              this.target = '';
+            })
+        }
+
+        if (this.showPort) {
+          TextInput({ placeholder: '端口', text: this.port })
+            .width(78)
+            .height(50)
+            .fontSize(15)
+            .fontColor('#F7F8FA')
+            .placeholderColor('#6F747D')
+            .backgroundColor('#151619')
+            .borderRadius(12)
+            .padding({ left: 10, right: 10 })
+            .border({ width: 1, color: '#34363C' })
+            .type(InputType.Number)
+            .onChange((value: string) => {
+              this.port = value;
+            })
+        }
+      }
+      .width('100%')
     }
     .width('100%')
-    .padding(16)
-    .backgroundColor(AppColors.surface)
-    .borderRadius(AppRadius.lg)
-    .border({ width: 1, color: AppColors.border })
+    .padding(14)
+    .backgroundColor('#25272C')
+    .borderRadius(AppRadius.md)
+    .border({ width: 1, color: '#363940' })
   }
 }

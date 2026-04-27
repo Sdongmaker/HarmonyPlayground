@@ -1,4 +1,4 @@
-import { AppColors, AppRadius } from '../../theme/AppTheme';
+import { AppColors } from '../../theme/AppTheme';
 
 export class ResultStatItem {
   label: string = '';
@@ -22,22 +22,24 @@ export struct ResultStatGrid {
         GridItem() {
           Column({ space: 6 }) {
             Text(item.value)
-              .fontSize(20)
+              .fontSize(18)
               .fontWeight(FontWeight.Bold)
               .fontColor(item.color)
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
             Text(item.label)
               .fontSize(11)
-              .fontColor(AppColors.textSecondary)
+              .fontColor('#A7ABB4')
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
           }
           .width('100%')
           .padding(12)
-          .backgroundColor(AppColors.surface)
-          .borderRadius(AppRadius.md)
-          .border({ width: 1, color: AppColors.border })
+          .height(76)
+          .justifyContent(FlexAlign.Center)
+          .backgroundColor('#25272C')
+          .borderRadius(12)
+          .border({ width: 1, color: '#363940' })
         }
       }, (item: ResultStatItem, index: number) => `${index}-${item.label}`)
     }

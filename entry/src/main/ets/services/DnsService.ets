@@ -1,17 +1,19 @@
 import connection from '@ohos.net.connection';
 import { DnsQueryResult, DnsRecord } from '../models/NetworkToolModels';
+import { normalizeHostTarget } from './NetworkTargetUtils';
 
 export class DnsService {
   static async resolveHost(host: string, recordType: string = 'A', serverName: string = '系统默认', serverAddress: string = '--'): Promise<DnsQueryResult> {
     const result = new DnsQueryResult();
-    result.host = host;
+    const queryHost = normalizeHostTarget(host);
+    result.host = queryHost;
     result.recordType = recordType;
     result.serverName = serverName;
     result.serverAddress = serverAddress;
     const startedAt = Date.now();
 
     try {
-      const addresses = await connection.getAddressesByName(host);
+      const addresses = await connection.getAddressesByName(queryHost);
       const uniqueAddresses: Array<string> = [];
       addresses.forEach((item: connection.NetAddress) => {
         if (item.address && uniqueAddresses.indexOf(item.address) < 0) {

@@ -8,56 +8,65 @@ export struct TerminalPanel {
   accentColor: string = AppColors.primary;
 
   build() {
-    Column({ space: 10 }) {
+    Column({ space: 12 }) {
       Row() {
         Text(this.title)
-          .fontSize(16)
+          .fontSize(15)
           .fontWeight(FontWeight.Bold)
-          .fontColor(AppColors.textPrimary)
+          .fontColor('#F3F4F6')
           .layoutWeight(1)
         Text('Terminal')
           .fontSize(11)
+          .fontWeight(FontWeight.Bold)
           .fontColor(this.accentColor)
       }
       .width('100%')
 
-      if (this.command.length > 0) {
-        Text(`$ ${this.command}`)
-          .fontSize(12)
-          .fontColor('#D7E8FF')
-          .fontFamily('monospace')
-          .width('100%')
-          .padding(10)
-          .backgroundColor('#101827')
-          .borderRadius(AppRadius.sm)
-      }
-
-      Column({ space: 6 }) {
-        if (this.logs.length === 0) {
-          Text('等待执行...')
+      Column({ space: 8 }) {
+        if (this.command.length > 0) {
+          Text(`$ ${this.command}`)
             .fontSize(12)
-            .fontColor('#9CA3AF')
+            .fontColor(this.accentColor)
             .fontFamily('monospace')
             .width('100%')
-        } else {
-          ForEach(this.logs, (log: string) => {
-            Text(log)
-              .fontSize(12)
-              .fontColor('#D1D5DB')
-              .fontFamily('monospace')
-              .width('100%')
-          }, (log: string, index: number) => `${index}-${log}`)
+            .maxLines(2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
         }
+
+        Scroll() {
+          Column({ space: 6 }) {
+            if (this.logs.length === 0) {
+              Text('等待执行...')
+                .fontSize(12)
+                .fontColor('#7C828B')
+                .fontFamily('monospace')
+                .width('100%')
+            } else {
+              ForEach(this.logs, (log: string) => {
+                Text(log)
+                  .fontSize(12)
+                  .fontColor('#87F59A')
+                  .fontFamily('monospace')
+                  .lineHeight(18)
+                  .width('100%')
+              }, (log: string, index: number) => `${index}-${log}`)
+            }
+          }
+          .width('100%')
+        }
+        .width('100%')
+        .height(188)
       }
       .width('100%')
       .padding(12)
-      .backgroundColor('#111827')
-      .borderRadius(AppRadius.md)
+      .backgroundColor('#101114')
+      .borderRadius(12)
+      .border({ width: 1, color: '#2A2C31' })
     }
     .width('100%')
-    .padding(16)
-    .backgroundColor(AppColors.surface)
-    .borderRadius(AppRadius.lg)
-    .border({ width: 1, color: AppColors.border })
+    .padding(14)
+    .backgroundColor('#25272C')
+    .borderRadius(AppRadius.md)
+    .border({ width: 1, color: '#363940' })
   }
 }

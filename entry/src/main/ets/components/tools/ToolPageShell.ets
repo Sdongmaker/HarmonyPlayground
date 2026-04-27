@@ -1,5 +1,10 @@
-import router from '@ohos.router';
 import { AppColors } from '../../theme/AppTheme';
+
+const ToolDarkBg: string = '#17181B';
+const ToolDarkHeader: string = '#202125';
+const ToolDarkControl: string = '#2A2C31';
+const ToolDarkBorder: string = '#35373D';
+const ToolMutedText: string = '#A7ABB4';
 
 @Component
 export struct ToolPageShell {
@@ -14,49 +19,67 @@ export struct ToolPageShell {
 
   build() {
     Column() {
-      Row({ space: 12 }) {
+      Row({ space: 10 }) {
         Text('‹')
-          .fontSize(34)
-          .fontColor(this.accentColor)
-          .width(44)
-          .height(44)
+          .fontSize(30)
+          .fontColor('#FFFFFF')
+          .width(40)
+          .height(40)
           .textAlign(TextAlign.Center)
-          .backgroundColor('#FFFFFF')
-          .borderRadius(22)
+          .backgroundColor(ToolDarkControl)
+          .borderRadius(20)
+          .border({ width: 1, color: ToolDarkBorder })
           .onClick(() => {
-            router.back();
+            this.getUIContext().getRouter().back();
           })
 
-        Column({ space: 3 }) {
+        Column({ space: 5 }) {
           Text(this.title)
-            .fontSize(22)
+            .fontSize(19)
             .fontWeight(FontWeight.Bold)
-            .fontColor(AppColors.textPrimary)
+            .fontColor('#F5F6F8')
+            .textAlign(TextAlign.Center)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
           Text(this.subtitle)
-            .fontSize(12)
-            .fontColor(AppColors.textSecondary)
+            .fontSize(11)
+            .fontColor(ToolMutedText)
+            .textAlign(TextAlign.Center)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
         }
         .layoutWeight(1)
-        .alignItems(HorizontalAlign.Start)
+        .alignItems(HorizontalAlign.Center)
+
+        Text('i')
+          .fontSize(15)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(this.accentColor)
+          .width(40)
+          .height(40)
+          .textAlign(TextAlign.Center)
+          .backgroundColor(ToolDarkControl)
+          .borderRadius(20)
+          .border({ width: 1, color: ToolDarkBorder })
       }
       .width('100%')
-      .padding({ left: 16, right: 16, top: 14, bottom: 12 })
-      .backgroundColor(AppColors.surface)
-      .border({ width: { bottom: 1 }, color: AppColors.border })
+      .height(74)
+      .padding({ left: 14, right: 14, top: 10, bottom: 10 })
+      .backgroundColor(ToolDarkHeader)
+      .border({ width: { bottom: 1 }, color: ToolDarkBorder })
 
       Scroll() {
         Column({ space: 14 }) {
           this.content()
         }
         .width('100%')
-        .padding(16)
+        .padding({ left: 14, right: 14, top: 14, bottom: 24 })
       }
       .layoutWeight(1)
+      .backgroundColor(ToolDarkBg)
     }
     .width('100%')
     .height('100%')
-    .backgroundColor(AppColors.background)
+    .backgroundColor(ToolDarkBg)
   }
 }

@@ -13,9 +13,9 @@ export struct ProgressPanel {
     Column({ space: 10 }) {
       Row() {
         Text(this.title)
-          .fontSize(16)
+          .fontSize(15)
           .fontWeight(FontWeight.Bold)
-          .fontColor(AppColors.textPrimary)
+          .fontColor('#F3F4F6')
           .layoutWeight(1)
         Text(`${this.progress}%`)
           .fontSize(13)
@@ -28,27 +28,27 @@ export struct ProgressPanel {
         .width('100%')
         .height(8)
         .color(this.accentColor)
-        .backgroundColor(AppColors.background)
+        .backgroundColor('#151619')
 
       Row() {
         Text(this.current.length > 0 ? this.current : '等待开始')
           .fontSize(12)
-          .fontColor(AppColors.textSecondary)
+          .fontColor('#A7ABB4')
           .layoutWeight(1)
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
         if (this.total > 0) {
           Text(`${this.scanned}/${this.total}`)
             .fontSize(12)
-            .fontColor(AppColors.textTertiary)
+            .fontColor('#7F858F')
         }
       }
       .width('100%')
     }
     .width('100%')
-    .padding(16)
-    .backgroundColor(AppColors.surface)
-    .borderRadius(AppRadius.lg)
-    .border({ width: 1, color: AppColors.border })
+    .padding(14)
+    .backgroundColor('#25272C')
+    .borderRadius(AppRadius.md)
+    .border({ width: 1, color: '#363940' })
   }
 }

@@ -2,10 +2,10 @@ import { AppColors, AppRadius, getScoreTint } from '../theme/AppTheme';
 
 @Component
 export struct ScoreCard {
-  label: string = '';
-  value: number = -1;
-  color: string = AppColors.green;
-  hint: string = '';
+  @Prop label: string = '';
+  @Prop value: number = -1;
+  @Prop color: string = AppColors.green;
+  @Prop hint: string = '';
 
   build() {
     Row({ space: 10 }) {

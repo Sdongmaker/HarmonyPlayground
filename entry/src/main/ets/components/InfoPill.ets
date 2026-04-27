@@ -2,8 +2,8 @@ import { AppRadius } from '../theme/AppTheme';
 
 @Component
 export struct InfoPill {
-  label: string = '';
-  color: string = '#18B96B';
+  @Prop label: string = '';
+  @Prop color: string = '#18B96B';
 
   build() {
     Text(this.label)

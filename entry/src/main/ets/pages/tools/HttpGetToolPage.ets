@@ -49,19 +49,21 @@ struct HttpGetToolPage {
       }
       if (result.errorMessage.length > 0) {
         lines.push(result.errorMessage);
+        lines.push('建议：若 DNS 成功但 HTTP 失败，请检查证书、代理、模拟器网络策略或目标站点访问限制。');
       }
       this.logs = lines;
     } catch (error) {
       this.status = '失败';
-      this.logs = ['HTTP 请求失败，请检查 URL、DNS、TCP 或证书状态。'];
+      this.logs = ['HTTP 请求失败，请检查 URL、DNS、TCP 或证书状态。', '模拟器网络、DNS、证书或代理策略可能影响 HTTPS；可切换 www.baidu.com 或真机复测。'];
+    } finally {
+      this.running = false;
     }
-    this.running = false;
   }
 
   build() {
     Column() {
       ToolPageShell({ title: 'HTTP GET', subtitle: '请求状态码、响应头和耗时', accentColor: '#20BFC6' }) {
-        WarningNotice({ title: 'Timing 说明', message: 'HarmonyOS HTTP API 不稳定提供 DNS/TCP/TLS/TTFB 分段耗时，当前展示总耗时。', accentColor: '#20BFC6' })
+        WarningNotice({ title: 'Timing 说明', message: 'HarmonyOS HTTP API 不稳定提供 DNS/TCP/TLS/TTFB 分段耗时，当前展示总耗时。模拟器失败时请优先切换国内快捷目标或真机验证。', accentColor: '#20BFC6' })
         TargetInputCard({ title: 'URL', placeholder: '例如 https://www.huawei.com', target: $target, showPort: false, port: $unusedPort })
         QuickChipRow({ items: this.quickTargets, accentColor: '#20BFC6', onSelect: (value: string) => {
           this.target = value;
@@ -94,7 +96,7 @@ struct HttpGetToolPage {
       .height(48)
       .textAlign(TextAlign.Center)
       .backgroundColor(this.running ? AppColors.disabledText : '#20BFC6')
-      .borderRadius(24)
+      .borderRadius(12)
       .onClick(() => {
         this.run();
       })

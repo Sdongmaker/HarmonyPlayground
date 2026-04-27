@@ -1,4 +1,4 @@
-import { AppColors, AppRadius } from '../../theme/AppTheme';
+import { AppColors } from '../../theme/AppTheme';
 
 @Component
 export struct QuickChipRow {
@@ -11,10 +11,11 @@ export struct QuickChipRow {
       ForEach(this.items, (item: string) => {
         Text(item)
           .fontSize(12)
+          .fontWeight(FontWeight.Medium)
           .fontColor(this.accentColor)
-          .padding({ left: 12, right: 12, top: 7, bottom: 7 })
-          .backgroundColor('#F4F8FF')
-          .borderRadius(AppRadius.sm)
+          .padding({ left: 11, right: 11, top: 7, bottom: 7 })
+          .backgroundColor('#24262A')
+          .borderRadius(13)
           .border({ width: 1, color: `${this.accentColor}33` })
           .margin({ right: 8, bottom: 8 })
           .onClick(() => {
