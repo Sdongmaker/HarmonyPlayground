@@ -1,5 +1,17 @@
 {
   "src": [
-    "pages/Index"
+    "pages/Index",
+    "pages/tools/PingToolPage",
+    "pages/tools/TracerouteToolPage",
+    "pages/tools/DnsToolPage",
+    "pages/tools/TcpToolPage",
+    "pages/tools/UdpToolPage",
+    "pages/tools/LanScanToolPage",
+    "pages/tools/CameraDetectToolPage",
+    "pages/tools/NetBiosToolPage",
+    "pages/tools/HttpGetToolPage",
+    "pages/tools/ConnectionTestToolPage",
+    "pages/tools/LatencyTestToolPage",
+    "pages/tools/LocalInfoToolPage"
   ]
 }

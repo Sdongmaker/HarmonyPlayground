@@ -2,6 +2,7 @@ import wifiManager from '@ohos.wifiManager';
 import connection from '@ohos.net.connection';
 import http from '@ohos.net.http';
 import socket from '@ohos.net.socket';
+import router from '@ohos.router';
 import { DiagnosticRecord, DrawerItem, DeviceItem, HealthScore, NavTab, NetworkSnapshot, SettingItem, ToolItem } from '../models/AppModels';
 import { AppColors } from '../theme/AppTheme';
 import { InfoPill } from '../components/InfoPill';
@@ -92,24 +93,24 @@ struct Index {
   ];
 
   private networkLayerTools: Array<ToolItem> = [
-    new ToolItem('Ping', '连通性延迟', '◎', '#1E88E5'),
-    new ToolItem('Traceroute', '路由追踪', '⌁', '#9C27B0'),
-    new ToolItem('DNS', '解析测试', '▤', '#2E8CA0'),
-    new ToolItem('TCP', '端口连通', '⇄', '#F28C2B'),
-    new ToolItem('UDP', '报文探测', '✈', '#30C75A'),
-    new ToolItem('局域网扫描', '发现同网设备', '▭', '#5C6BE8'),
-    new ToolItem('摄像头检测', '识别摄像设备', '■', '#D93CEC'),
-    new ToolItem('NetBIOS 扫描', '主机名发现', '⌁', '#6370EA')
+    new ToolItem('Ping', '连通性延迟', '◎', '#1E88E5', true, 'pages/tools/PingToolPage'),
+    new ToolItem('Traceroute', '路由追踪', '⌁', '#9C27B0', true, 'pages/tools/TracerouteToolPage'),
+    new ToolItem('DNS', '解析测试', '▤', '#2E8CA0', true, 'pages/tools/DnsToolPage'),
+    new ToolItem('TCP', '端口连通', '⇄', '#F28C2B', true, 'pages/tools/TcpToolPage'),
+    new ToolItem('UDP', '报文探测', '✈', '#30C75A', true, 'pages/tools/UdpToolPage'),
+    new ToolItem('局域网扫描', '发现同网设备', '▭', '#5C6BE8', true, 'pages/tools/LanScanToolPage'),
+    new ToolItem('摄像头检测', '识别摄像设备', '■', '#D93CEC', true, 'pages/tools/CameraDetectToolPage'),
+    new ToolItem('NetBIOS 扫描', '主机名发现', '⌁', '#6370EA', true, 'pages/tools/NetBiosToolPage')
   ];
 
   private appLayerTools: Array<ToolItem> = [
-    new ToolItem('HTTP', '请求耗时测试', '◎', '#20BFC6'),
-    new ToolItem('连接测试', '网络可达性', '⌁', '#20D6C5'),
-    new ToolItem('延迟测试', '多目标响应', '▥', '#35B957')
+    new ToolItem('HTTP', '请求耗时测试', '◎', '#20BFC6', true, 'pages/tools/HttpGetToolPage'),
+    new ToolItem('连接测试', '网络可达性', '⌁', '#20D6C5', true, 'pages/tools/ConnectionTestToolPage'),
+    new ToolItem('延迟测试', '多目标响应', '▥', '#35B957', true, 'pages/tools/LatencyTestToolPage')
   ];
 
   private systemTools: Array<ToolItem> = [
-    new ToolItem('本机信息', 'IP 与系统网络', '▯', '#6670D8')
+    new ToolItem('本机信息', 'IP 与系统网络', '▯', '#6670D8', true, 'pages/tools/LocalInfoToolPage')
   ];
 
   private devices: Array<DeviceItem> = [
@@ -576,7 +577,7 @@ struct Index {
               if (rowIndex * 2 + columnIndex < items.length) {
                 ToolCard({ item: items[rowIndex * 2 + columnIndex] })
                   .onClick(() => {
-                    this.runTool(items[rowIndex * 2 + columnIndex]);
+                    this.openTool(items[rowIndex * 2 + columnIndex]);
                   })
               } else {
                 Blank()
@@ -592,6 +593,19 @@ struct Index {
       .width('100%')
     }
     .width('100%')
+  }
+
+  openTool(item: ToolItem): void {
+    if (!item.available || item.route.length === 0) {
+      return;
+    }
+    try {
+      router.pushUrl({ url: item.route });
+    } catch (error) {
+      this.toolResultTitle = '页面跳转失败';
+      this.toolResultStatus = '请检查页面注册配置';
+      this.toolResultDetail = item.route;
+    }
   }
 
   getToolRowIndexes(length: number): Array<number> {

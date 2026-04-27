@@ -38,13 +38,15 @@ export class ToolItem {
   icon: string = '';
   accentColor: string = '';
   available: boolean = true;
+  route: string = '';
 
-  constructor(title: string, description: string, icon: string, accentColor: string, available: boolean = true) {
+  constructor(title: string, description: string, icon: string, accentColor: string, available: boolean = true, route: string = '') {
     this.title = title;
     this.description = description;
     this.icon = icon;
     this.accentColor = accentColor;
     this.available = available;
+    this.route = route;
   }
 }
 
