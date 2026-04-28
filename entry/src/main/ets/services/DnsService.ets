@@ -3,6 +3,9 @@ import { DnsQueryResult, DnsRecord } from '../models/NetworkToolModels';
 import { normalizeHostTarget } from './NetworkTargetUtils';
 
 export class DnsService {
+  static readonly SYSTEM_RESOLVER_LIMITATION: string = '系统 DNS API 仅返回默认网络解析后的最终 IP；A/AAAA 按返回 IP 分类，CNAME 链和 TTL 未随接口返回时会标注能力受限。';
+  static readonly CNAME_UNAVAILABLE_MESSAGE: string = '系统解析未返回 CNAME 链；当前能力受限，未生成模拟 CNAME 记录';
+
   static async resolveHost(host: string, recordType: string = 'A', serverName: string = '系统默认', serverAddress: string = '--'): Promise<DnsQueryResult> {
     const result = new DnsQueryResult();
     const queryHost = normalizeHostTarget(host);
@@ -31,7 +34,7 @@ export class DnsService {
       result.durationMs = Date.now() - startedAt;
       result.success = result.records.length > 0;
       if (!result.success) {
-        result.errorMessage = '系统解析未返回匹配记录';
+        result.errorMessage = recordType === 'CNAME' ? DnsService.CNAME_UNAVAILABLE_MESSAGE : '系统解析未返回匹配记录';
       }
     } catch (error) {
       result.durationMs = Date.now() - startedAt;

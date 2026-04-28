@@ -1,14 +1,16 @@
 import connection from '@ohos.net.connection';
 import socket from '@ohos.net.socket';
 import { DiagnosticRecord, DrawerItem, DeviceItem, HealthScore, NavTab, NetworkSnapshot, SettingItem, ToolItem } from '../models/AppModels';
-import { BandwidthProbeProgress, BandwidthProbeResult, LatencyTarget } from '../models/NetworkToolModels';
+import { BandwidthProbeProgress, BandwidthProbeResult, LanDeviceResult, LatencyTarget, PortDefinition } from '../models/NetworkToolModels';
 import { AppColors } from '../theme/AppTheme';
 import { InfoPill } from '../components/InfoPill';
 import { ScoreCard } from '../components/ScoreCard';
 import { SectionHeader } from '../components/SectionHeader';
 import { ToolCard } from '../components/ToolCard';
 import { HttpProbeService } from '../services/HttpProbeService';
+import { LanScanService, ScanProgress } from '../services/LanScanService';
 import { findLatencyTargetByHost, formatLatencyTargetLabel, getDefaultHealthTarget, getHealthTargets } from '../services/LatencyTargetCatalog';
+import { NetworkChangeEvent, NetworkChangeService } from '../services/NetworkChangeService';
 import { NetworkInfoService } from '../services/NetworkInfoService';
 
 const SPEED_TEST_NODE_NAME = 'Cloudflare Speed';
@@ -17,6 +19,17 @@ const SPEED_TEST_UPLOAD_BYTES = 1024 * 1024;
 const SPEED_TEST_DURATION_MS = 10000;
 const SPEED_TEST_DOWNLOAD_URL = `https://speed.cloudflare.com/__down?bytes=${SPEED_TEST_DOWNLOAD_BYTES}`;
 const SPEED_TEST_UPLOAD_URL = 'https://speed.cloudflare.com/__up';
+const LIVE_SPEED_SAMPLE_WINDOW = 5;
+const RUN_STATE_IDLE = 'idle';
+const RUN_STATE_CHECKING = 'running';
+const RUN_STATE_SUCCESS = 'success';
+const RUN_STATE_ERROR = 'error';
+const RUN_STATE_LIMITED = 'limited';
+const RUN_STATE_PARTIAL = 'partial';
+const RUN_STATE_CANCELLED = 'cancelled';
+const RUN_STATE_NO_WIFI = 'defaultNetwork';
+const DEVICE_EVIDENCE_BOUNDARY = '只展示系统网络快照、默认路由或 TCP 开放端口等真实证据，不使用模拟设备。';
+const DEVICE_EMPTY_REASON = '暂无真实设备证据。可能原因：防火墙拦截端口探测、AP 隔离/VLAN 隔离、网络或 Wi-Fi/位置权限未授权、模拟器 NAT 无法访问真实局域网。';
 
 function parseIPv4(value: string): Array<number> {
   const parts = value.split('.');
@@ -65,7 +78,7 @@ struct Index {
   @State activeTab: number = 0;
   @State drawerOpen: boolean = false;
   @State settingOpen: boolean = false;
-  @State checkState: string = 'idle';
+  @State checkState: string = RUN_STATE_IDLE;
   @State httpTarget: string = getDefaultHealthTarget().host;
   @State tcpPort: number = 443;
   @State autoScanTime: string = '5秒';
@@ -75,7 +88,21 @@ struct Index {
   @State toolResultTitle: string = '等待选择工具';
   @State toolResultDetail: string = '点击任意可用工具后，会在这里显示检测结果。';
   @State toolResultStatus: string = '未开始';
+  @State initialSnapshotLoading: boolean = true;
   @State snapshot: NetworkSnapshot = new NetworkSnapshot();
+  @State networkTitle: string = '当前网络';
+  @State networkCaption: string = '正在读取当前网络状态';
+  @State networkRssiLabel: string = '--';
+  @State networkBandLabel: string = '频段未返回';
+  @State networkSignalLabel: string = '信号未返回';
+  @State networkSignalLevel: number = 0;
+  @State networkIpLabel: string = '系统未返回';
+  @State networkGatewayLabel: string = '系统未返回';
+  @State networkDnsLabel: string = '系统未返回';
+  @State networkIpv6Label: string = '系统未返回';
+  @State networkInterfaceLabel: string = '系统未返回';
+  @State networkUpdatedLabel: string = '未刷新';
+  @State networkNoticeLabel: string = '';
   @State score: HealthScore = new HealthScore();
   @State history: Array<DiagnosticRecord> = [];
   @State liveDownloadMbps: number = 0;
@@ -86,7 +113,23 @@ struct Index {
   @State liveElapsedMs: number = 0;
   @State speedPhase: string = 'idle';
   @State testingTick: number = 0;
+  @State devices: Array<DeviceItem> = [];
+  @State devicesRefreshing: boolean = false;
+  @State deviceRefreshMessage: string = '点击刷新，只显示真实识别到的设备';
+  @State deviceEmptyReason: string = DEVICE_EMPTY_REASON;
+  @State diagnosticLogTitle: string = '启动诊断';
+  @State diagnosticLogDetail: string = '正在等待网络快照。';
+  @State diagnosticLogStatus: string = '未开始';
+  private initialSnapshotTimerId: number = -1;
+  private snapshotDisplayTimerId: number = -1;
   private testingTimerId: number = -1;
+  private speedTestRunId: number = 0;
+  private speedTestCancelRequested: boolean = false;
+  private liveDownloadSpeedSamples: Array<number> = [];
+  private liveUploadSpeedSamples: Array<number> = [];
+  private pageActive: boolean = false;
+  private networkSnapshotRequestId: number = 0;
+  private networkChangeService: NetworkChangeService = new NetworkChangeService();
 
   private tabs: Array<NavTab> = [
     new NavTab('健康', '⌁'),
@@ -97,7 +140,7 @@ struct Index {
 
   private healthTargets: Array<LatencyTarget> = getHealthTargets();
 
-  private networkLayerTools: Array<ToolItem> = [
+  private toolEntries: Array<ToolItem> = [
     new ToolItem('Ping', '连通性延迟', '◎', '#1E88E5', true, 'pages/tools/PingToolPage'),
     new ToolItem('Traceroute', '路由追踪', '⌁', '#9C27B0', true, 'pages/tools/TracerouteToolPage'),
     new ToolItem('DNS', '解析测试', '▤', '#2E8CA0', true, 'pages/tools/DnsToolPage'),
@@ -105,24 +148,11 @@ struct Index {
     new ToolItem('UDP', '报文探测', '✈', '#30C75A', true, 'pages/tools/UdpToolPage'),
     new ToolItem('局域网扫描', '发现同网设备', '▭', '#5C6BE8', true, 'pages/tools/LanScanToolPage'),
     new ToolItem('摄像头检测', '识别摄像设备', '■', '#D93CEC', true, 'pages/tools/CameraDetectToolPage'),
-    new ToolItem('NetBIOS 扫描', '主机名发现', '⌁', '#6370EA', true, 'pages/tools/NetBiosToolPage')
-  ];
-
-  private appLayerTools: Array<ToolItem> = [
+    new ToolItem('NetBIOS 扫描', '主机名发现', '⌁', '#6370EA', true, 'pages/tools/NetBiosToolPage'),
     new ToolItem('HTTP', '请求耗时测试', '◎', '#20BFC6', true, 'pages/tools/HttpGetToolPage'),
     new ToolItem('连接测试', '网络可达性', '⌁', '#20D6C5', true, 'pages/tools/ConnectionTestToolPage'),
-    new ToolItem('延迟测试', '多目标响应', '▥', '#35B957', true, 'pages/tools/LatencyTestToolPage')
-  ];
-
-  private systemTools: Array<ToolItem> = [
+    new ToolItem('延迟测试', '多目标响应', '▥', '#35B957', true, 'pages/tools/LatencyTestToolPage'),
     new ToolItem('本机信息', 'IP 与系统网络', '▯', '#6670D8', true, 'pages/tools/LocalInfoToolPage')
-  ];
-
-  private devices: Array<DeviceItem> = [
-    new DeviceItem('本机设备', '192.168.31.155', '随机化 MAC', 'HarmonyOS', '我的设备', '刚刚', true),
-    new DeviceItem('客厅路由器', '192.168.31.1', '02:06:20:00:00:00', 'Xiaomi', '在线', '1 分钟前', true),
-    new DeviceItem('未知手机', '192.168.31.42', '已隐藏', '未知厂商', '新发现', '8 分钟前', false),
-    new DeviceItem('旧平板', '192.168.31.88', '已隐藏', 'Tablet', '离线', '昨天', true)
   ];
 
   private drawerItems: Array<DrawerItem> = [
@@ -133,16 +163,59 @@ struct Index {
   ];
 
   aboutToAppear() {
-    this.refreshInitialNetworkSnapshot();
+    this.pageActive = true;
+    this.prepareInitialNetworkLoadingState();
+    this.startNetworkChangeListener();
+    this.initialSnapshotTimerId = setTimeout(() => {
+      this.initialSnapshotTimerId = -1;
+      this.refreshInitialNetworkSnapshot();
+    }, 0);
   }
 
   aboutToDisappear() {
+    this.pageActive = false;
+    this.networkSnapshotRequestId++;
+    this.stopNetworkChangeListener();
+    this.cancelHealthCheck(false);
+    if (this.initialSnapshotTimerId >= 0) {
+      clearTimeout(this.initialSnapshotTimerId);
+      this.initialSnapshotTimerId = -1;
+    }
+    this.clearSnapshotDisplayTimer();
     this.stopTestingTicker();
   }
 
   async refreshInitialNetworkSnapshot(): Promise<void> {
-    this.snapshot = await this.readNetworkSnapshot();
-    this.statusMessage = this.snapshot.ip === '--' ? '默认网络信息受限，可点击体检继续检测连通性' : `默认网络 ${this.snapshot.ip} 已就绪`;
+    const requestId = this.nextNetworkSnapshotRequestId();
+    try {
+      const initialSnapshot = await this.readNetworkSnapshot();
+      if (!this.canApplyNetworkSnapshotRequest(requestId)) {
+        return;
+      }
+      this.initialSnapshotLoading = false;
+      this.setNetworkSnapshot(initialSnapshot);
+      this.devices = this.buildRealDeviceList(this.snapshot, []);
+      this.deviceEmptyReason = this.getDeviceEmptyReason(this.snapshot);
+      this.statusMessage = this.snapshot.ip === '--' ? '默认网络信息受限，可点击体检继续检测连通性' : `默认网络 ${this.snapshot.ip} 已就绪`;
+      this.deviceRefreshMessage = this.devices.length === 0 ? '未获取到本机或网关证据；刷新只会展示真实扫描结果' : '已读取本机/网关真实证据，点击刷新扫描开放端口主机';
+      this.updateDiagnosticLog('启动诊断', this.getSnapshotDiagnosticDetail(this.snapshot), this.snapshot.ip === '--' ? '受限' : '完成');
+    } catch (error) {
+      if (!this.canApplyNetworkSnapshotRequest(requestId)) {
+        return;
+      }
+      this.initialSnapshotLoading = false;
+      const limitedSnapshot = new NetworkSnapshot();
+      limitedSnapshot.ssid = '--';
+      limitedSnapshot.networkType = '读取失败';
+      limitedSnapshot.networkSource = '系统权限或默认网络';
+      limitedSnapshot.limitationMessage = '默认网络或 WiFi 信息系统未返回/权限受限，可继续尝试体检测速';
+      this.setNetworkSnapshot(limitedSnapshot);
+      this.devices = [];
+      this.deviceEmptyReason = this.getDeviceEmptyReason(limitedSnapshot);
+      this.statusMessage = '网络快照读取失败：系统未返回网络详情，可继续尝试体检测速';
+      this.deviceRefreshMessage = '网络快照读取失败；不会展示无证据设备';
+      this.updateDiagnosticLog('启动诊断', '默认网络和 WiFi 信息系统未返回/权限受限，未伪造成功状态；测速入口仍可尝试。', '受限');
+    }
   }
 
   build() {
@@ -190,7 +263,7 @@ struct Index {
     Row() {
       this.NavIconButton(this.settingOpen ? 'back' : 'menu')
 
-      Text(this.settingOpen ? '设置' : '网络诊断')
+      Text(this.settingOpen ? '设置' : '网络诊断工具')
         .fontSize(19)
         .fontWeight(FontWeight.Medium)
         .fontColor(AppColors.textPrimary)
@@ -375,21 +448,23 @@ struct Index {
     Column({ space: 14 }) {
       Row() {
         Column({ space: 5 }) {
-          Text(this.snapshot.ssid === '--' ? '当前网络' : this.snapshot.ssid)
+          Text(this.networkTitle)
             .fontSize(24)
             .fontWeight(FontWeight.Bold)
             .fontColor('#FFFFFF')
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
-          Text(this.snapshot.isWifiActive ? 'WiFi 已连接 · 网络健康监测中' : '未检测到 WiFi 连接')
+          Text(this.networkCaption)
             .fontSize(13)
             .fontColor('#D7E3FF')
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
         }
         .layoutWeight(1)
         .alignItems(HorizontalAlign.Start)
 
         Column({ space: 2 }) {
-          Text(this.snapshot.rssi === 0 ? '--' : `${this.snapshot.rssi}`)
+          Text(this.networkRssiLabel)
             .fontSize(28)
             .fontWeight(FontWeight.Bold)
             .fontColor('#FFFFFF')
@@ -402,23 +477,36 @@ struct Index {
       .width('100%')
 
       Row({ space: 8 }) {
-        InfoPill({ label: this.snapshot.band > 5000 ? '5G' : (this.snapshot.band > 0 ? '2.4G' : '频段 --'), color: AppColors.green })
+        InfoPill({ label: this.networkBandLabel, color: AppColors.green })
         InfoPill({ label: this.getDownloadPillLabel(), color: '#F04F93' })
         InfoPill({ label: this.getUploadPillLabel(), color: '#20BFC6' })
-        InfoPill({ label: `等级 ${this.snapshot.signalLevel}`, color: AppColors.orange })
+        InfoPill({ label: this.networkSignalLabel, color: AppColors.orange })
       }
 
       Column({ space: 8 }) {
         Row() {
-          this.NetworkPair('IP', this.snapshot.ip)
-          this.NetworkPair('网关', this.snapshot.gateway)
+          this.NetworkPair('IP', this.getNetworkIpDisplayLabel())
+          this.NetworkPair('网关', this.networkGatewayLabel)
         }
         Row() {
-          this.NetworkPair('DNS', this.snapshot.dns)
-          this.NetworkPair('MAC', this.snapshot.bssid)
+          this.NetworkPair('DNS', this.networkDnsLabel)
+          this.NetworkPair('IPv6', this.networkIpv6Label)
+        }
+        Row() {
+          this.NetworkPair('网卡', this.networkInterfaceLabel)
+          this.NetworkPair('更新', this.networkUpdatedLabel)
         }
       }
       .width('100%')
+
+      if (this.networkNoticeLabel.length > 0) {
+        Text(this.networkNoticeLabel)
+          .fontSize(11)
+          .fontColor('#E7EEFF')
+          .lineHeight(16)
+          .maxLines(2)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+      }
 
       this.SignalLine()
     }
@@ -449,12 +537,12 @@ struct Index {
         .layoutWeight(1)
         .alignItems(HorizontalAlign.Start)
 
-        Text(this.checkState === 'checking' ? this.getSpeedProgressLabel() : '10 秒')
+        Text(this.getSpeedPanelBadgeLabel())
           .fontSize(12)
           .fontWeight(FontWeight.Bold)
-          .fontColor(this.checkState === 'checking' ? '#0D6B3F' : '#4A6559')
+          .fontColor(this.checkState === RUN_STATE_CHECKING ? '#0D6B3F' : (this.isSpeedTestCancelled() ? '#9A6500' : '#4A6559'))
           .padding({ left: 10, right: 10, top: 6, bottom: 6 })
-          .backgroundColor(this.checkState === 'checking' ? '#E2F6EA' : '#EEF4F1')
+          .backgroundColor(this.checkState === RUN_STATE_CHECKING ? '#E2F6EA' : (this.isSpeedTestCancelled() ? '#FFF3D6' : '#EEF4F1'))
           .borderRadius(14)
       }
       .width('100%')
@@ -492,7 +580,7 @@ struct Index {
 
       Row() {
         Column({ space: 2 }) {
-          Text(this.checkState === 'checking' ? '测速中' : (this.hasSpeedReport() ? '最近报告可用' : '等待开始'))
+          Text(this.getSpeedPanelStatusLabel())
             .fontSize(13)
             .fontWeight(FontWeight.Bold)
             .fontColor('#15261D')
@@ -505,17 +593,17 @@ struct Index {
         .layoutWeight(1)
         .alignItems(HorizontalAlign.Start)
 
-        Text(this.checkState === 'checking' ? '测试中' : (this.hasSpeedReport() ? '重新测速' : '开始测速'))
+        Text(this.getSpeedActionLabel())
           .fontSize(15)
           .fontWeight(FontWeight.Bold)
           .fontColor('#FFFFFF')
           .height(44)
           .padding({ left: 18, right: 18 })
           .textAlign(TextAlign.Center)
-          .backgroundColor(this.checkState === 'checking' ? '#9BB8A9' : '#11884F')
+          .backgroundColor(this.checkState === RUN_STATE_CHECKING ? '#D9534F' : '#11884F')
           .borderRadius(22)
           .onClick(() => {
-            this.runHealthCheck();
+            this.handleSpeedAction();
           })
       }
       .width('100%')
@@ -619,24 +707,40 @@ struct Index {
             .fontSize(20)
             .fontWeight(FontWeight.Bold)
             .fontColor('#10251B')
-          Text(this.hasSpeedReport() ? this.getReportTimeLabel() : '完成 10 秒测速后生成')
+          Text(this.isSpeedTestCancelled() ? '本次测速已取消' : (this.hasSpeedReport() ? this.getReportTimeLabel() : '完成 10 秒测速后生成'))
             .fontSize(12)
             .fontColor('#7A8580')
         }
         .layoutWeight(1)
         .alignItems(HorizontalAlign.Start)
 
-        Text(this.hasSpeedReport() ? this.getSpeedQualityLabel() : '未生成')
+        Text(this.isSpeedTestCancelled() ? '已取消' : (this.hasSpeedReport() ? this.getSpeedQualityLabel() : '未生成'))
           .fontSize(12)
           .fontWeight(FontWeight.Bold)
-          .fontColor(this.hasSpeedReport() ? this.getSpeedQualityColor() : '#8A9590')
+          .fontColor(this.isSpeedTestCancelled() ? '#B57900' : (this.hasSpeedReport() ? this.getSpeedQualityColor() : '#8A9590'))
           .padding({ left: 10, right: 10, top: 6, bottom: 6 })
-          .backgroundColor(this.hasSpeedReport() ? this.getSpeedQualityTint() : '#EEF3F0')
+          .backgroundColor(this.isSpeedTestCancelled() ? '#FFF3D6' : (this.hasSpeedReport() ? this.getSpeedQualityTint() : '#EEF3F0'))
           .borderRadius(14)
       }
       .width('100%')
 
-      if (this.hasSpeedReport()) {
+      if (this.isSpeedTestCancelled()) {
+        Column({ space: 8 }) {
+          Text('本次测速已取消，未生成成功报告。')
+            .fontSize(13)
+            .fontColor('#707B75')
+            .lineHeight(20)
+            .width('100%')
+          Text('后续下载/上传阶段结果会被忽略；重新开始后会按约 10 秒目标预算分阶段测速。')
+            .fontSize(12)
+            .fontColor('#B57900')
+            .width('100%')
+        }
+        .width('100%')
+        .padding(14)
+        .backgroundColor('#FFF9EC')
+        .borderRadius(16)
+      } else if (this.hasSpeedReport()) {
         Row({ space: 10 }) {
           this.ReportPrimaryMetric('下载', this.formatMbps(this.score.downloadMbps), '#F04F93')
           this.ReportPrimaryMetric('上传', this.formatMbps(this.score.uploadMbps), '#20BFC6')
@@ -652,13 +756,22 @@ struct Index {
           .width('100%')
           .height(64)
           Row({ space: 8 }) {
-            this.ReportMetric('下载数据', this.formatBytes(this.score.downloadBytes), this.formatDuration(this.score.downloadDurationMs))
-            this.ReportMetric('上传数据', this.formatBytes(this.score.uploadBytes), this.formatDuration(this.score.uploadDurationMs))
+            this.ReportMetric('下载数据', this.formatBytes(this.score.downloadBytes), this.getDownloadDataCaption())
+            this.ReportMetric('上传数据', this.formatBytes(this.getReportUploadBytes()), this.getUploadDataCaption())
           }
           .width('100%')
           .height(64)
         }
         .width('100%')
+
+        Text(`${this.getScoreBandwidthStageSummary(this.score)} · 实测 ${this.formatDuration(this.score.testDurationMs)}`)
+          .fontSize(12)
+          .fontWeight(FontWeight.Medium)
+          .fontColor('#4F6258')
+          .width('100%')
+          .padding({ left: 12, right: 12, top: 8, bottom: 8 })
+          .backgroundColor('#EEF6F2')
+          .borderRadius(12)
 
         Column({ space: 8 }) {
           Text('适用场景')
@@ -787,7 +900,7 @@ struct Index {
   @Builder
   CheckButton() {
     Column({ space: 10 }) {
-      if (this.checkState === 'checking') {
+      if (this.checkState === RUN_STATE_CHECKING) {
         Column({ space: 14 }) {
           this.LiveTestingIcon()
           Row({ space: 10 }) {
@@ -797,6 +910,18 @@ struct Index {
           Text(this.getSpeedPhaseText())
             .fontSize(13)
             .fontColor('#5F6B66')
+          Text('取消测试')
+            .fontSize(15)
+            .fontWeight(FontWeight.Bold)
+            .fontColor('#FFFFFF')
+            .height(42)
+            .padding({ left: 18, right: 18 })
+            .textAlign(TextAlign.Center)
+            .backgroundColor('#D9534F')
+            .borderRadius(21)
+            .onClick(() => {
+              this.cancelHealthCheck();
+            })
         }
         .height(260)
         .justifyContent(FlexAlign.Center)
@@ -821,7 +946,7 @@ struct Index {
             .stroke('#7AD99F')
             .strokeWidth(1)
           Column({ space: 8 }) {
-            Text(this.checkState === 'success' ? '重新体检' : '开始体检')
+            Text(this.hasSpeedReport() ? '重新体检' : '开始体检')
               .fontSize(30)
               .fontWeight(FontWeight.Bold)
               .fontColor('#FFFFFF')
@@ -964,11 +1089,11 @@ struct Index {
           .fontWeight(FontWeight.Bold)
           .fontColor('#10251B')
         Blank()
-        Text(this.checkState)
+        Text(this.getCheckStateLabel())
           .fontSize(12)
-          .fontColor(this.checkState === 'error' ? '#E84D4F' : '#18B96B')
+          .fontColor(this.getCheckStateColor())
           .padding({ left: 10, right: 10, top: 5, bottom: 5 })
-          .backgroundColor(this.checkState === 'error' ? '#FDECEC' : '#E8F6EE')
+          .backgroundColor(this.getCheckStateTint())
           .borderRadius(12)
       }
       Text(this.getBandwidthSummaryLabel())
@@ -992,6 +1117,38 @@ struct Index {
             .layoutWeight(1)
         }
       }, (item: string) => item)
+
+      Column({ space: 7 }) {
+        Row() {
+          Text('最近诊断日志')
+            .fontSize(13)
+            .fontWeight(FontWeight.Bold)
+            .fontColor('#10251B')
+            .layoutWeight(1)
+          Text(this.diagnosticLogStatus)
+            .fontSize(11)
+            .fontColor(this.getDiagnosticStatusColor(this.diagnosticLogStatus))
+            .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+            .backgroundColor(this.getDiagnosticStatusTint(this.diagnosticLogStatus))
+            .borderRadius(10)
+        }
+        .width('100%')
+
+        Text(this.diagnosticLogTitle)
+          .fontSize(12)
+          .fontWeight(FontWeight.Medium)
+          .fontColor('#3E4A45')
+
+        Text(this.diagnosticLogDetail)
+          .fontSize(12)
+          .fontColor('#6D7772')
+          .lineHeight(18)
+      }
+      .width('100%')
+      .padding(12)
+      .backgroundColor('#F7FAF8')
+      .borderRadius(16)
+      .border({ width: 1, color: '#E5ECE8' })
     }
     .width('100%')
     .alignItems(HorizontalAlign.Start)
@@ -1003,12 +1160,10 @@ struct Index {
 
   @Builder
   ToolsPage() {
-    Column({ space: 14 }) {
+    Column({ space: 10 }) {
       this.ToolsIntroCard()
       this.ToolResultCard()
-      this.ToolSection('网络层工具', '定位链路、端口与局域网问题', this.networkLayerTools)
-      this.ToolSection('应用层工具', '验证 HTTP、连接可达性与多目标延迟', this.appLayerTools)
-      this.ToolSection('系统工具', '查看本机网络与系统连接信息', this.systemTools)
+      this.ToolSection('全部工具', '链路、解析、端口、局域网与本机信息', this.toolEntries)
     }
     .width('100%')
   }
@@ -1069,7 +1224,7 @@ struct Index {
       .layoutWeight(1)
       .alignItems(HorizontalAlign.Start)
 
-      Text(`${this.networkLayerTools.length + this.appLayerTools.length + this.systemTools.length}`)
+      Text(`${this.toolEntries.length}`)
         .fontSize(23)
         .fontWeight(FontWeight.Bold)
         .fontColor('#0D6B3F')
@@ -1088,15 +1243,15 @@ struct Index {
 
   @Builder
   ToolSection(title: string, caption: string, items: Array<ToolItem>) {
-    Column({ space: 8 }) {
+    Column({ space: 7 }) {
       Row() {
-        Column({ space: 2 }) {
+        Column({ space: 1 }) {
           Text(title)
-            .fontSize(21)
+            .fontSize(16)
             .fontWeight(FontWeight.Bold)
             .fontColor('#12251C')
           Text(caption)
-            .fontSize(12)
+            .fontSize(11)
             .fontColor('#7A8580')
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -1105,36 +1260,28 @@ struct Index {
         .alignItems(HorizontalAlign.Start)
 
         Text(`${items.length} 项`)
-          .fontSize(12)
+          .fontSize(11)
           .fontColor('#8A9590')
-          .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+          .padding({ left: 8, right: 8, top: 4, bottom: 4 })
           .backgroundColor('#EEF3F0')
-          .borderRadius(14)
+          .borderRadius(10)
       }
       .width('100%')
 
-      Column({ space: 8 }) {
-        ForEach(this.getToolRowIndexes(items.length), (rowIndex: number) => {
-          Row({ space: 8 }) {
-            ForEach([0, 1], (columnIndex: number) => {
-              if (rowIndex * 2 + columnIndex < items.length) {
-                ToolCard({ item: items[rowIndex * 2 + columnIndex] })
-                  .layoutWeight(1)
-                  .height('100%')
-                  .onClick(() => {
-                    this.openTool(items[rowIndex * 2 + columnIndex]);
-                  })
-              } else {
-                Blank()
-                  .layoutWeight(1)
-                  .height(78)
-              }
-            }, (columnIndex: number) => `${rowIndex}-${columnIndex}`)
+      Grid() {
+        ForEach(items, (item: ToolItem) => {
+          GridItem() {
+            ToolCard({ item: item })
+              .height(56)
+              .onClick(() => {
+                this.openTool(item);
+              })
           }
-          .width('100%')
-          .height(78)
-        }, (rowIndex: number) => rowIndex.toString())
+        }, (item: ToolItem) => item.title)
       }
+      .columnsTemplate('1fr 1fr')
+      .columnsGap(7)
+      .rowsGap(7)
       .width('100%')
     }
     .width('100%')
@@ -1153,28 +1300,19 @@ struct Index {
     }
   }
 
-  getToolRowIndexes(length: number): Array<number> {
-    const rows: Array<number> = [];
-    const rowCount: number = Math.ceil(length / 2);
-    for (let index = 0; index < rowCount; index++) {
-      rows.push(index);
-    }
-    return rows.length > 0 ? rows : [0];
-  }
-
   @Builder
   DevicesPage() {
     Column({ space: 16 }) {
       Row() {
-        SectionHeader({ title: '设备管理', caption: '识别我的设备、网关和历史设备' })
+        SectionHeader({ title: '设备管理', caption: this.deviceRefreshMessage })
           .layoutWeight(1)
-        Text('刷新')
+        Text(this.devicesRefreshing ? '刷新中' : '刷新')
           .fontSize(14)
           .fontWeight(FontWeight.Medium)
-          .fontColor(AppColors.primary)
+          .fontColor(this.devicesRefreshing ? AppColors.textTertiary : AppColors.primary)
           .height(36)
           .padding({ left: 14, right: 14 })
-          .backgroundColor(AppColors.primarySoft)
+          .backgroundColor(this.devicesRefreshing ? '#EEF3F0' : AppColors.primarySoft)
           .borderRadius(18)
           .onClick(() => {
             this.refreshDevices();
@@ -1188,9 +1326,13 @@ struct Index {
       }
       .width('100%')
 
-      ForEach(this.devices, (item: DeviceItem) => {
-        this.DeviceRow(item)
-      }, (item: DeviceItem) => item.name + item.ip)
+      if (this.devices.length === 0) {
+        this.EmptyDeviceState()
+      } else {
+        ForEach(this.devices, (item: DeviceItem) => {
+          this.DeviceRow(item)
+        }, (item: DeviceItem) => item.name + item.ip + item.status)
+      }
     }
     .width('100%')
   }
@@ -1235,7 +1377,7 @@ struct Index {
             .layoutWeight(1)
           Text(item.status)
             .fontSize(11)
-            .fontColor(item.status === '新发现' ? '#F6A623' : '#18B96B')
+            .fontColor(item.status === '新发现' ? '#F6A623' : (item.status === '离线' ? '#9AA3A0' : '#18B96B'))
         }
         Text(`${item.ip} · ${item.vendor}`)
           .fontSize(12)
@@ -1243,12 +1385,41 @@ struct Index {
         Text(`${item.mac} · ${item.lastSeen}`)
           .fontSize(11)
           .fontColor('#9AA3A0')
+        Text(item.evidenceSource.length > 0 ? `证据：${item.evidenceSource}` : '证据：未记录')
+          .fontSize(11)
+          .fontColor('#66736E')
+          .lineHeight(17)
       }
       .layoutWeight(1)
       .alignItems(HorizontalAlign.Start)
     }
     .width('100%')
     .padding(14)
+    .backgroundColor('#FFFFFF')
+    .borderRadius(20)
+    .border({ width: 1, color: '#E5ECE8' })
+  }
+
+  @Builder
+  EmptyDeviceState() {
+    Column({ space: 8 }) {
+      Text(this.devicesRefreshing ? '正在扫描真实设备' : '暂无真实设备记录')
+        .fontSize(18)
+        .fontWeight(FontWeight.Bold)
+        .fontColor('#17271F')
+      Text(this.devicesRefreshing ? this.deviceRefreshMessage : '点击刷新后，只显示本机、默认网关和 TCP 探测到的同网在线主机。')
+        .fontSize(13)
+        .fontColor('#6D7772')
+        .lineHeight(20)
+        .textAlign(TextAlign.Center)
+      Text(this.devicesRefreshing ? DEVICE_EVIDENCE_BOUNDARY : this.deviceEmptyReason)
+        .fontSize(12)
+        .fontColor('#8A9490')
+        .lineHeight(18)
+        .textAlign(TextAlign.Center)
+    }
+    .width('100%')
+    .padding(20)
     .backgroundColor('#FFFFFF')
     .borderRadius(20)
     .border({ width: 1, color: '#E5ECE8' })
@@ -1315,7 +1486,7 @@ struct Index {
       .onClick(() => {
         this.settingOpen = true;
       })
-      this.ProfileMenu('关于网络诊断助手', '1.0.0', false)
+      this.ProfileMenu('关于网络诊断工具', '1.0.0', false)
       Blank()
       Text('京ICP备13025710号-27A')
         .fontSize(11)
@@ -1390,7 +1561,7 @@ struct Index {
           Divider().height(10).color('#F2F4F3')
           this.SettingRow(new SettingItem('隐私说明', '仅本机诊断'), '')
           this.SettingRow(new SettingItem('常见问题', '权限与能力说明'), '')
-          this.SettingRow(new SettingItem('关于', '网络诊断助手 1.0.0'), '')
+          this.SettingRow(new SettingItem('关于', '网络诊断工具 1.0.0'), '')
         }
         .width('100%')
       }
@@ -1593,7 +1764,7 @@ struct Index {
         Line()
           .height(2)
           .layoutWeight(1)
-          .backgroundColor(item <= this.snapshot.signalLevel ? '#FFFFFF' : '#7E9DFF')
+          .backgroundColor(item <= this.networkSignalLevel ? '#FFFFFF' : '#7E9DFF')
       }, (item: number) => item.toString())
     }
     .width('100%')
@@ -1725,6 +1896,382 @@ struct Index {
     return `${hour}:${minute}`;
   }
 
+  prepareInitialNetworkLoadingState(): void {
+    this.initialSnapshotLoading = true;
+    this.snapshot = new NetworkSnapshot();
+    this.devices = [];
+    this.statusMessage = '首页已显示，正在后台读取真实网络信息';
+    this.deviceRefreshMessage = '正在后台读取网络快照；不会展示模拟设备';
+    this.deviceEmptyReason = DEVICE_EMPTY_REASON;
+    this.networkTitle = '当前网络';
+    this.networkCaption = '首屏已就绪 · 正在读取真实网络信息';
+    this.networkRssiLabel = '--';
+    this.networkBandLabel = '频段读取中';
+    this.networkSignalLabel = '信号读取中';
+    this.networkSignalLevel = 0;
+    this.networkIpLabel = '系统未返回';
+    this.networkGatewayLabel = '系统未返回';
+    this.networkDnsLabel = '系统未返回';
+    this.networkIpv6Label = '系统未返回';
+    this.networkInterfaceLabel = '系统未返回';
+    this.networkUpdatedLabel = '读取中';
+    this.networkNoticeLabel = '正在读取默认网络与 WiFi 信息，结果返回后自动更新';
+    this.updateDiagnosticLog('启动诊断', '首页先显示默认状态，网络快照正在后台读取。', '未开始');
+  }
+
+  startNetworkChangeListener(): void {
+    this.networkChangeService.start((event: NetworkChangeEvent): void => {
+      this.refreshNetworkSnapshotAfterChange(event);
+    }, (message: string): void => {
+      this.handleNetworkChangeLimited(message);
+    }, 1500);
+  }
+
+  stopNetworkChangeListener(): void {
+    this.networkChangeService.stop();
+  }
+
+  handleNetworkChangeLimited(message: string): void {
+    if (!this.pageActive) {
+      return;
+    }
+    this.statusMessage = `${message}；自动刷新受限，可继续手动体检或刷新设备`;
+    this.updateDiagnosticLog('网络变化监听', `${message}。系统 API 受限时不会伪造网络变化，手动刷新仍可用。`, '受限');
+  }
+
+  async refreshNetworkSnapshotAfterChange(event: NetworkChangeEvent): Promise<void> {
+    if (!this.pageActive) {
+      return;
+    }
+    const requestId = this.nextNetworkSnapshotRequestId();
+    const keepRunningStatus = this.checkState === RUN_STATE_CHECKING;
+    if (!keepRunningStatus) {
+      this.statusMessage = `${event.reason}，正在自动刷新网络快照...`;
+    }
+
+    try {
+      const latestSnapshot = await this.readNetworkSnapshot();
+      if (!this.canApplyNetworkSnapshotRequest(requestId)) {
+        return;
+      }
+      this.initialSnapshotLoading = false;
+      this.setNetworkSnapshot(latestSnapshot);
+      this.devices = this.buildRealDeviceList(latestSnapshot, []);
+      this.deviceEmptyReason = this.getDeviceEmptyReason(latestSnapshot);
+      this.deviceRefreshMessage = this.devices.length === 0 ? '网络已变化但未取得设备证据；可手动刷新尝试真实扫描' : '网络已变化，已更新本机/网关证据，可手动扫描设备';
+      if (!keepRunningStatus) {
+        this.statusMessage = latestSnapshot.ip === '--' ? '网络已变化，快照刷新受限，可手动体检继续验证' : `网络已变化，已刷新默认网络 ${latestSnapshot.ip}`;
+        this.updateDiagnosticLog('网络变化自动刷新', `${event.reason}：${this.getSnapshotDiagnosticDetail(latestSnapshot)}`, latestSnapshot.ip === '--' ? '受限' : '完成');
+      }
+    } catch (error) {
+      if (!this.canApplyNetworkSnapshotRequest(requestId)) {
+        return;
+      }
+      this.initialSnapshotLoading = false;
+      const limitedSnapshot = new NetworkSnapshot();
+      limitedSnapshot.ssid = '--';
+      limitedSnapshot.networkType = '自动刷新失败';
+      limitedSnapshot.networkSource = '网络变化监听';
+      limitedSnapshot.limitationMessage = '网络变化后默认网络或 WiFi 信息系统未返回/权限受限，可继续尝试体检测速';
+      this.setNetworkSnapshot(limitedSnapshot);
+      this.devices = [];
+      this.deviceEmptyReason = this.getDeviceEmptyReason(limitedSnapshot);
+      this.deviceRefreshMessage = '网络变化后快照刷新受限；不会展示无证据设备';
+      if (!keepRunningStatus) {
+        this.statusMessage = `${event.reason}后快照刷新受限，可继续尝试体检测速`;
+        this.updateDiagnosticLog('网络变化自动刷新', `${event.reason}后默认网络或 WiFi 信息受限，未伪造网络状态；测速入口仍可尝试。`, '受限');
+      }
+    }
+  }
+
+  nextNetworkSnapshotRequestId(): number {
+    this.networkSnapshotRequestId++;
+    return this.networkSnapshotRequestId;
+  }
+
+  canApplyNetworkSnapshotRequest(requestId: number): boolean {
+    return this.pageActive && requestId === this.networkSnapshotRequestId;
+  }
+
+  clearSnapshotDisplayTimer(): void {
+    if (this.snapshotDisplayTimerId >= 0) {
+      clearTimeout(this.snapshotDisplayTimerId);
+      this.snapshotDisplayTimerId = -1;
+    }
+  }
+
+  setNetworkSnapshot(snapshot: NetworkSnapshot): void {
+    this.snapshot = snapshot;
+    this.updateNetworkSnapshotDisplay(snapshot);
+    this.clearSnapshotDisplayTimer();
+    this.snapshotDisplayTimerId = setTimeout(() => {
+      this.snapshotDisplayTimerId = -1;
+      if (!this.pageActive) {
+        return;
+      }
+      this.updateNetworkSnapshotDisplay(this.snapshot);
+    }, 50);
+  }
+
+  updateNetworkSnapshotDisplay(snapshot: NetworkSnapshot): void {
+    this.networkTitle = this.getNetworkTitle(snapshot);
+    this.networkCaption = this.getNetworkStatusCaption(snapshot);
+    this.networkRssiLabel = snapshot.rssi === 0 ? '--' : `${snapshot.rssi}`;
+    this.networkBandLabel = snapshot.band > 5000 ? '5G' : (snapshot.band > 0 ? '2.4G' : '频段未返回');
+    this.networkSignalLabel = this.getSignalLevelLabel(snapshot);
+    this.networkSignalLevel = snapshot.rssi === 0 ? 0 : snapshot.signalLevel;
+    this.networkIpLabel = this.formatSnapshotField(snapshot.ip);
+    this.networkGatewayLabel = this.formatSnapshotField(snapshot.gateway);
+    this.networkDnsLabel = this.formatDnsSnapshot(snapshot);
+    this.networkIpv6Label = this.formatSnapshotField(snapshot.ipv6);
+    this.networkInterfaceLabel = this.formatSnapshotField(snapshot.interfaceName);
+    this.networkUpdatedLabel = this.formatSnapshotTime(snapshot.updatedAt);
+    this.networkNoticeLabel = this.getSnapshotNoticeLabel(snapshot);
+  }
+
+  formatSnapshotTime(value: number): string {
+    if (value <= 0) {
+      return '未刷新';
+    }
+    const date = new Date(value);
+    const hour = date.getHours().toString().padStart(2, '0');
+    const minute = date.getMinutes().toString().padStart(2, '0');
+    const second = date.getSeconds().toString().padStart(2, '0');
+    return `${hour}:${minute}:${second}`;
+  }
+
+  formatSnapshotField(value: string): string {
+    if (value.length === 0 || value === '--') {
+      return '系统未返回';
+    }
+    return value;
+  }
+
+  hasReadableWifiIdentity(snapshot: NetworkSnapshot): boolean {
+    return snapshot.ssid.length > 0 &&
+      snapshot.ssid !== '--' &&
+      snapshot.ssid !== 'WiFi 信息受限' &&
+      snapshot.ssid !== '网络信息受限' &&
+      snapshot.ssid !== '未连接 WiFi';
+  }
+
+  getNetworkTitle(snapshot: NetworkSnapshot): string {
+    if (this.hasReadableWifiIdentity(snapshot)) {
+      return snapshot.ssid;
+    }
+    if (snapshot.hasDefaultNet) {
+      return '默认网络';
+    }
+    return '当前网络';
+  }
+
+  extractFirstIPv4(value: string): string {
+    const parts = value.split(' ');
+    for (let index = 0; index < parts.length; index++) {
+      const candidate = parts[index].replace('，', '').replace('。', '');
+      if (parseIPv4(candidate).length === 4) {
+        return candidate;
+      }
+    }
+    return '';
+  }
+
+  getNetworkIpDisplayLabel(): string {
+    if (this.networkIpLabel !== '系统未返回') {
+      return this.networkIpLabel;
+    }
+    const statusIp = this.extractFirstIPv4(this.statusMessage);
+    return statusIp.length > 0 ? statusIp : this.networkIpLabel;
+  }
+
+  formatDnsSnapshot(snapshot: NetworkSnapshot): string {
+    if (snapshot.dnsList.length > 0) {
+      const visible: Array<string> = snapshot.dnsList.slice(0, 2);
+      const suffix = snapshot.dnsList.length > 2 ? ` 等 ${snapshot.dnsList.length} 个` : '';
+      return `${visible.join(' / ')}${suffix}`;
+    }
+    return snapshot.dns === '--' || snapshot.dns.length === 0 ? '系统未返回/受限' : snapshot.dns;
+  }
+
+  getSystemDnsProbeTarget(snapshot: NetworkSnapshot): string {
+    if (snapshot.dnsList.length > 0) {
+      return snapshot.dnsList[0];
+    }
+    return snapshot.dns === '--' || snapshot.dns.length === 0 ? '' : snapshot.dns;
+  }
+
+  getSignalLevelLabel(snapshot: NetworkSnapshot): string {
+    if (!snapshot.isWifiActive || snapshot.rssi === 0 || snapshot.signalLevel <= 0) {
+      return '信号未返回';
+    }
+    if (snapshot.signalLevel >= 4) {
+      return '信号优秀';
+    }
+    if (snapshot.signalLevel >= 3) {
+      return '信号良好';
+    }
+    if (snapshot.signalLevel >= 2) {
+      return '信号一般';
+    }
+    return '信号较弱';
+  }
+
+  getNetworkStatusCaption(snapshot: NetworkSnapshot): string {
+    if (this.initialSnapshotLoading) {
+      return '首屏已就绪 · 正在读取真实网络信息';
+    }
+    if (snapshot.networkType === '读取失败' && !snapshot.hasDefaultNet) {
+      return '网络详情读取受限 · 可继续尝试测速';
+    }
+    const source = snapshot.networkSource.length > 0 ? snapshot.networkSource : '系统网络';
+    if (snapshot.isEmulatorNetwork) {
+      return `${source} · 默认网络出口测速`;
+    }
+    const hasWifiIdentity = this.hasReadableWifiIdentity(snapshot);
+    if (snapshot.hasDefaultNet) {
+      if (snapshot.isWifiActive && hasWifiIdentity) {
+        return `WiFi 已连接 · ${snapshot.networkType}`;
+      }
+      if (snapshot.isWifiActive) {
+        return `${source} · WiFi 详情未返回，测速可用`;
+      }
+      return `${source} · 默认网络出口测速`;
+    }
+    if (snapshot.isWifiActive) {
+      return hasWifiIdentity ? `WiFi 已连接 · ${snapshot.networkType}` : 'WiFi 状态可用 · 默认网络未确认';
+    }
+    if (snapshot.limitationMessage.length > 0) {
+      return '网络信息受限 · 未取得默认网络详情';
+    }
+    return '未检测到可用默认网络';
+  }
+
+  getSnapshotNoticeLabel(snapshot: NetworkSnapshot): string {
+    const notices: Array<string> = [];
+    if (snapshot.isEmulatorNetwork) {
+      notices.push('当前为模拟器 NAT，不能代表真机 WiFi 扫描能力');
+    }
+    if (snapshot.limitationMessage.length > 0) {
+      notices.push(snapshot.limitationMessage);
+    }
+    return notices.join('；');
+  }
+
+  getCheckStateLabel(): string {
+    if (this.checkState === RUN_STATE_CHECKING) {
+      return '检测中';
+    }
+    if (this.checkState === RUN_STATE_SUCCESS) {
+      return '正常';
+    }
+    if (this.checkState === RUN_STATE_ERROR) {
+      return '失败';
+    }
+    if (this.checkState === RUN_STATE_LIMITED) {
+      return '受限';
+    }
+    if (this.checkState === RUN_STATE_PARTIAL) {
+      return '部分完成';
+    }
+    if (this.checkState === RUN_STATE_CANCELLED) {
+      return '已取消';
+    }
+    if (this.checkState === RUN_STATE_NO_WIFI) {
+      return '默认网络';
+    }
+    return '未开始';
+  }
+
+  getCheckStateColor(): string {
+    if (this.checkState === RUN_STATE_ERROR) {
+      return '#E84D4F';
+    }
+    if (this.checkState === RUN_STATE_LIMITED || this.checkState === RUN_STATE_NO_WIFI || this.checkState === RUN_STATE_PARTIAL || this.checkState === RUN_STATE_CANCELLED) {
+      return '#B57900';
+    }
+    if (this.checkState === RUN_STATE_CHECKING) {
+      return '#0D6B3F';
+    }
+    return '#18B96B';
+  }
+
+  getCheckStateTint(): string {
+    if (this.checkState === RUN_STATE_ERROR) {
+      return '#FDECEC';
+    }
+    if (this.checkState === RUN_STATE_LIMITED || this.checkState === RUN_STATE_NO_WIFI || this.checkState === RUN_STATE_PARTIAL || this.checkState === RUN_STATE_CANCELLED) {
+      return '#FFF3D6';
+    }
+    return '#E8F6EE';
+  }
+
+  getDiagnosticStatusColor(status: string): string {
+    if (status.indexOf('失败') >= 0) {
+      return '#E84D4F';
+    }
+    if (status.indexOf('受限') >= 0 || status.indexOf('部分') >= 0 || status.indexOf('取消') >= 0 || status.indexOf('未开始') >= 0) {
+      return '#B57900';
+    }
+    return '#11884F';
+  }
+
+  getDiagnosticStatusTint(status: string): string {
+    if (status.indexOf('失败') >= 0) {
+      return '#FDECEC';
+    }
+    if (status.indexOf('受限') >= 0 || status.indexOf('取消') >= 0 || status.indexOf('未开始') >= 0) {
+      return '#FFF3D6';
+    }
+    return '#E5F6ED';
+  }
+
+  updateDiagnosticLog(title: string, detail: string, status: string): void {
+    this.diagnosticLogTitle = title;
+    this.diagnosticLogDetail = detail;
+    this.diagnosticLogStatus = status;
+  }
+
+  getSnapshotDiagnosticDetail(snapshot: NetworkSnapshot): string {
+    const defaultNet = snapshot.hasDefaultNet ? '默认网络可用' : '默认网络未确认';
+    const source = snapshot.networkSource.length > 0 ? snapshot.networkSource : '系统未返回来源';
+    const parts: Array<string> = [
+      defaultNet,
+      `来源 ${source}`,
+      `IP ${this.formatSnapshotField(snapshot.ip)}`,
+      `网关 ${this.formatSnapshotField(snapshot.gateway)}`,
+      `DNS ${this.formatDnsSnapshot(snapshot)}`,
+      `网卡 ${this.formatSnapshotField(snapshot.interfaceName)}`
+    ];
+    if (snapshot.ipv6 !== '--') {
+      parts.push(`IPv6 ${snapshot.ipv6}`);
+    }
+    if (snapshot.limitationMessage.length > 0) {
+      parts.push(snapshot.limitationMessage);
+    }
+    if (snapshot.isEmulatorNetwork) {
+      parts.push('模拟器 NAT 已标记，设备发现结果不能等同真机局域网');
+    }
+    return parts.join('；');
+  }
+
+  getHealthDiagnosticDetail(score: HealthScore): string {
+    const uploadBytesText = score.uploadSuccess ? this.formatBytes(score.uploadBytes) :
+      (score.uploadConfirmedBytes > 0 ? `${this.formatBytes(score.uploadConfirmedBytes)} 已发送未确认` : this.formatBytes(score.uploadBytes));
+    const parts: Array<string> = [
+      `节点 ${score.speedNodeName.length > 0 ? score.speedNodeName : SPEED_TEST_NODE_NAME}`,
+      `下载 ${this.formatMbps(score.downloadMbps)} / ${this.formatBytes(score.downloadBytes)}`,
+      `上传 ${this.formatMbps(score.uploadMbps)} / ${uploadBytesText}`,
+      this.getScoreBandwidthStageSummary(score),
+      `延迟 ${this.formatMs(score.latencyMs)}`,
+      `抖动 ${this.formatMs(score.jitterMs)}`,
+      `耗时 ${this.formatDuration(score.testDurationMs)}`
+    ];
+    if (score.speedErrorMessage.length > 0) {
+      parts.push(score.speedErrorMessage);
+    }
+    return parts.join('；');
+  }
+
   addHistory(title: string, detail: string, status: string): void {
     const nextRecord = new DiagnosticRecord(title, detail, this.getNowLabel(), status);
     const nextHistory = [nextRecord, ...this.history];
@@ -1751,28 +2298,200 @@ struct Index {
   }
 
   async refreshDevices(): Promise<void> {
-    const latestSnapshot = await this.readNetworkSnapshot();
-    this.snapshot = latestSnapshot;
-    const nextDevices: Array<DeviceItem> = [];
-
-    nextDevices.push(new DeviceItem(
-      '本机设备',
-      latestSnapshot.ip === '--' ? '待连接' : latestSnapshot.ip,
-      latestSnapshot.bssid === '--' ? '随机化 MAC' : latestSnapshot.bssid,
-      latestSnapshot.networkType,
-      latestSnapshot.isWifiActive ? '我的设备' : '离线',
-      '刚刚',
-      true
-    ));
-
-    if (latestSnapshot.gateway !== '--') {
-      nextDevices.push(new DeviceItem('默认网关', latestSnapshot.gateway, '网关地址', 'Router', '在线', '刚刚', true));
+    if (this.devicesRefreshing) {
+      return;
     }
 
-    nextDevices.push(new DeviceItem('未知手机', '192.168.31.42', '已隐藏', '未知厂商', '新发现', '8 分钟前', false));
-    nextDevices.push(new DeviceItem('旧平板', '192.168.31.88', '已隐藏', 'Tablet', '离线', '昨天', true));
-    this.devices = nextDevices;
-    this.addHistory('设备刷新', `发现 ${this.getOnlineDeviceCount()} 台在线设备`, '完成');
+    this.devicesRefreshing = true;
+    this.deviceRefreshMessage = '正在读取当前网络信息...';
+    try {
+      const latestSnapshot = await this.readNetworkSnapshot();
+      this.setNetworkSnapshot(latestSnapshot);
+      this.devices = this.buildRealDeviceList(latestSnapshot, []);
+      this.deviceEmptyReason = this.getDeviceEmptyReason(latestSnapshot);
+
+      const candidateResult = LanScanService.buildLanCandidateResult(
+        latestSnapshot.ip,
+        latestSnapshot.gateway,
+        false,
+        latestSnapshot.isEmulatorNetwork
+      );
+      const hosts = candidateResult.candidates;
+
+      if (hosts.length === 0) {
+        const reason = candidateResult.reason.length > 0 ? candidateResult.reason : '系统未返回/受限：未生成局域网候选地址。';
+        this.deviceRefreshMessage = '未获取到可扫描候选；不会生成设备记录';
+        this.addHistory('设备刷新', `${reason} ${DEVICE_EMPTY_REASON} ${latestSnapshot.limitationMessage}`, '受限');
+        return;
+      }
+
+      const ports: Array<number> = [22, 80, 139, 443, 445, 554, 8080];
+      this.deviceRefreshMessage = candidateResult.notice.length > 0 ?
+        `正在扫描 ${hosts.length} 个候选地址；${candidateResult.notice}` :
+        `正在扫描 ${hosts.length} 个候选地址...`;
+      const scannedDevices = await LanScanService.scanHosts(hosts, ports, 420, undefined, (progress: ScanProgress) => {
+        this.deviceRefreshMessage = `扫描中 ${progress.scanned}/${progress.total}：${progress.currentHost}`;
+      });
+      this.devices = this.buildRealDeviceList(latestSnapshot, scannedDevices);
+      this.deviceRefreshMessage = this.devices.length === 0 ? '未发现真实设备证据；请检查防火墙、AP 隔离、权限或模拟器 NAT' : `刷新完成：展示 ${this.devices.length} 条真实证据，TCP 扫描发现 ${scannedDevices.length} 个开放端口主机`;
+      this.addHistory('设备刷新', this.devices.length === 0 ? DEVICE_EMPTY_REASON : `展示 ${this.devices.length} 条真实证据，TCP 扫描发现 ${scannedDevices.length} 个开放端口主机。`, this.devices.length === 0 ? '受限' : '完成');
+    } catch (error) {
+      this.deviceRefreshMessage = '刷新失败；仅保留已有真实证据，请检查网络权限、默认网络、防火墙或模拟器 NAT';
+      if (this.devices.length === 0) {
+        this.deviceEmptyReason = DEVICE_EMPTY_REASON;
+      }
+      this.addHistory('设备刷新', '读取或扫描真实设备失败，未生成模拟设备。', '失败');
+    } finally {
+      this.devicesRefreshing = false;
+    }
+  }
+
+  buildRealDeviceList(snapshot: NetworkSnapshot, scannedDevices: Array<LanDeviceResult>): Array<DeviceItem> {
+    const result: Array<DeviceItem> = [];
+    const seenIps: Array<string> = [];
+
+    if (snapshot.ip !== '--') {
+      result.push(new DeviceItem(
+        '本机设备',
+        snapshot.ip,
+        snapshot.bssid === '--' ? 'BSSID 系统未返回' : `Wi-Fi BSSID ${snapshot.bssid}`,
+        snapshot.networkType,
+        '本机',
+        '刚刚',
+        true,
+        this.buildLocalDeviceEvidence(snapshot)
+      ));
+      seenIps.push(snapshot.ip);
+    }
+
+    if (snapshot.gateway !== '--' && seenIps.indexOf(snapshot.gateway) < 0) {
+      result.push(new DeviceItem(
+        '默认网关',
+        snapshot.gateway,
+        'MAC 未读取',
+        '默认路由',
+        '网关',
+        '刚刚',
+        true,
+        this.buildGatewayEvidence(snapshot)
+      ));
+      seenIps.push(snapshot.gateway);
+    }
+
+    scannedDevices.forEach((device: LanDeviceResult) => {
+      if (device.ip.length === 0 || seenIps.indexOf(device.ip) >= 0 || !device.online || device.openPorts.length === 0) {
+        return;
+      }
+      result.push(new DeviceItem(
+        this.getScannedDeviceName(device),
+        device.ip,
+        'MAC 未读取',
+        this.formatOpenPortLabel(device.openPorts),
+        '新发现',
+        device.latencyMs > 0 ? `${device.latencyMs}ms` : 'TCP 可达',
+        false,
+        this.buildScannedDeviceEvidence(device)
+      ));
+      seenIps.push(device.ip);
+    });
+
+    return result;
+  }
+
+  getDeviceEmptyReason(snapshot: NetworkSnapshot): string {
+    const parts: Array<string> = [DEVICE_EMPTY_REASON];
+    if (snapshot.limitationMessage.length > 0) {
+      parts.push(snapshot.limitationMessage);
+    }
+    if (snapshot.isEmulatorNetwork) {
+      parts.push('当前疑似模拟器 NAT，仅代表模拟器/宿主机网络，不能按真机局域网在线设备解读。');
+    }
+    parts.push(DEVICE_EVIDENCE_BOUNDARY);
+    return parts.join(' ');
+  }
+
+  buildLocalDeviceEvidence(snapshot: NetworkSnapshot): string {
+    const parts: Array<string> = [`当前设备本机信息 IP ${snapshot.ip}`];
+    if (snapshot.interfaceName !== '--') {
+      parts.push(`网卡 ${snapshot.interfaceName}`);
+    }
+    if (snapshot.networkSource.length > 0) {
+      parts.push(`来源 ${snapshot.networkSource}`);
+    }
+    if (snapshot.isEmulatorNetwork) {
+      parts.push('疑似模拟器 NAT，仅代表当前运行环境');
+    }
+    return parts.join('；');
+  }
+
+  buildGatewayEvidence(snapshot: NetworkSnapshot): string {
+    const parts: Array<string> = [`默认网关 ${snapshot.gateway}`];
+    if (snapshot.networkSource.length > 0) {
+      parts.push(`网关来源 ${snapshot.networkSource}`);
+    }
+    if (snapshot.limitationMessage.length > 0) {
+      parts.push(snapshot.limitationMessage);
+    }
+    if (snapshot.isEmulatorNetwork) {
+      parts.push('疑似模拟器 NAT 虚拟网关，需真机同 Wi-Fi 复测');
+    }
+    return parts.join('；');
+  }
+
+  buildScannedDeviceEvidence(device: LanDeviceResult): string {
+    const parts: Array<string> = [`TCP 开放端口 ${this.formatOpenPortEvidence(device.openPorts)}`];
+    parts.push(`扫描来源 ${device.source.length > 0 ? device.source : 'TCP'}`);
+    if (device.latencyMs > 0) {
+      parts.push(`连接耗时 ${device.latencyMs}ms`);
+    }
+    return parts.join('；');
+  }
+
+  getScannedDeviceName(device: LanDeviceResult): string {
+    if (this.hasOpenPort(device, 554)) {
+      return '疑似视频设备';
+    }
+    if (this.hasOpenPort(device, 80) || this.hasOpenPort(device, 443) || this.hasOpenPort(device, 8080)) {
+      return '疑似 Web 设备';
+    }
+    if (this.hasOpenPort(device, 139) || this.hasOpenPort(device, 445)) {
+      return '疑似文件共享设备';
+    }
+    if (this.hasOpenPort(device, 22)) {
+      return 'SSH 主机';
+    }
+    return '在线主机';
+  }
+
+  hasOpenPort(device: LanDeviceResult, port: number): boolean {
+    for (let index = 0; index < device.openPorts.length; index++) {
+      if (device.openPorts[index].port === port) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  formatOpenPortLabel(ports: Array<PortDefinition>): string {
+    if (ports.length === 0) {
+      return 'TCP 可达';
+    }
+    const labels: Array<string> = [];
+    ports.forEach((port: PortDefinition) => {
+      labels.push(`${port.name}/${port.port}`);
+    });
+    return labels.join('、');
+  }
+
+  formatOpenPortEvidence(ports: Array<PortDefinition>): string {
+    if (ports.length === 0) {
+      return '未记录';
+    }
+    const labels: Array<string> = [];
+    ports.forEach((port: PortDefinition) => {
+      labels.push(`${port.protocol}/${port.port} ${port.name}`);
+    });
+    return labels.join('、');
   }
 
   async runTool(item: ToolItem): Promise<void> {
@@ -1823,8 +2542,8 @@ struct Index {
 
   async runLocalInfoTool(): Promise<string> {
     const latestSnapshot = await this.readNetworkSnapshot();
-    this.snapshot = latestSnapshot;
-    return `本机 IP ${latestSnapshot.ip}，网关 ${latestSnapshot.gateway}，DNS ${latestSnapshot.dns}，SSID ${latestSnapshot.ssid}，信号 ${latestSnapshot.rssi || '--'} dBm，网络状态：${latestSnapshot.networkType}。`;
+    this.setNetworkSnapshot(latestSnapshot);
+    return `本机 IP ${latestSnapshot.ip}，网关 ${latestSnapshot.gateway}，DNS ${this.formatDnsSnapshot(latestSnapshot)}，SSID ${latestSnapshot.ssid}，信号 ${latestSnapshot.rssi || '--'} dBm，网络状态：${latestSnapshot.networkType}。`;
   }
 
   async runDnsTool(): Promise<string> {
@@ -1847,12 +2566,15 @@ struct Index {
 
   async runUdpTool(): Promise<string> {
     const latestSnapshot = await this.readNetworkSnapshot();
-    const dnsServer = latestSnapshot.dns === '--' ? '8.8.8.8' : latestSnapshot.dns;
+    const dnsServer = this.getSystemDnsProbeTarget(latestSnapshot);
+    if (dnsServer.length === 0) {
+      return '系统未返回 DNS 服务器列表/权限受限，未发送 UDP DNS 探测；请先在本机信息确认系统 DNS，或在 UDP 工具中手动输入目标。';
+    }
     const sent = await this.sendUdpDnsProbe(dnsServer);
     if (!sent) {
       return `UDP 探测发送失败，目标 ${dnsServer}:53。请检查系统网络权限、DNS 地址和 UDP 出口策略。`;
     }
-    return `UDP DNS 探测报文已发送到 ${dnsServer}:53。移动系统不保证应用层收到响应；若 DNS 解析工具同时失败，重点排查 UDP/53 或 DNS 服务。`;
+    return `UDP DNS 探测报文已发送到 ${dnsServer}:53（系统 DNS：${this.formatDnsSnapshot(latestSnapshot)}）。移动系统不保证应用层收到响应；若 DNS 解析工具同时失败，重点排查 UDP/53 或 DNS 服务。`;
   }
 
   async runPingTool(): Promise<string> {
@@ -1865,7 +2587,7 @@ struct Index {
 
   async runTracerouteTool(): Promise<string> {
     const latestSnapshot = await this.readNetworkSnapshot();
-    this.snapshot = latestSnapshot;
+    this.setNetworkSnapshot(latestSnapshot);
     const dnsAddresses = await this.resolveHost(this.httpTarget);
     const tcpLatency = await this.probeTcp(this.httpTarget, 443, 3000);
     const httpLatency = await this.measureHttpLatency();
@@ -2021,25 +2743,13 @@ struct Index {
 
   async getLanCandidates(): Promise<Array<string>> {
     const latestSnapshot = await this.readNetworkSnapshot();
-    this.snapshot = latestSnapshot;
-    const baseIp = latestSnapshot.ip !== '--' ? latestSnapshot.ip : latestSnapshot.gateway;
-    const parts = parseIPv4(baseIp);
-    if (parts.length !== 4) {
-      return [];
-    }
-    const prefix = `${parts[0]}.${parts[1]}.${parts[2]}`;
-    const candidates: Array<string> = [];
-    const suffixes: Array<number> = [1, 2, 10, 20, 50, 100, 101, 102, 150, 200, 254];
-    suffixes.forEach((suffix: number) => {
-      const ip = `${prefix}.${suffix}`;
-      if (ip !== latestSnapshot.ip && candidates.indexOf(ip) < 0) {
-        candidates.push(ip);
-      }
-    });
-    if (latestSnapshot.gateway !== '--' && candidates.indexOf(latestSnapshot.gateway) < 0) {
-      candidates.unshift(latestSnapshot.gateway);
-    }
-    return candidates;
+    this.setNetworkSnapshot(latestSnapshot);
+    return LanScanService.buildLanCandidateResult(
+      latestSnapshot.ip,
+      latestSnapshot.gateway,
+      false,
+      latestSnapshot.isEmulatorNetwork
+    ).candidates;
   }
 
   async scanHosts(hosts: Array<string>, ports: Array<number>, timeout: number): Promise<Array<string>> {
@@ -2103,27 +2813,92 @@ struct Index {
     return `${SPEED_TEST_NODE_NAME} · 下载与上传分阶段真实测速`;
   }
 
+  isSpeedTestCancelled(): boolean {
+    return this.checkState === RUN_STATE_CANCELLED;
+  }
+
+  getSpeedPanelBadgeLabel(): string {
+    if (this.checkState === RUN_STATE_CHECKING) {
+      return this.getSpeedProgressLabel();
+    }
+    if (this.isSpeedTestCancelled()) {
+      return '已取消';
+    }
+    return '10 秒';
+  }
+
+  getSpeedPanelStatusLabel(): string {
+    if (this.checkState === RUN_STATE_CHECKING) {
+      return '测速中';
+    }
+    if (this.isSpeedTestCancelled()) {
+      return '已取消';
+    }
+    return this.hasSpeedReport() ? '最近报告可用' : '等待开始';
+  }
+
+  getSpeedActionLabel(): string {
+    if (this.checkState === RUN_STATE_CHECKING) {
+      return '取消测试';
+    }
+    return this.hasSpeedReport() || this.isSpeedTestCancelled() ? '重新测速' : '开始测速';
+  }
+
+  handleSpeedAction(): void {
+    if (this.checkState === RUN_STATE_CHECKING) {
+      this.cancelHealthCheck();
+      return;
+    }
+    this.runHealthCheck();
+  }
+
   getBandwidthSummaryLabel(): string {
+    if (this.isSpeedTestCancelled()) {
+      return '测速已取消 / 未生成报告';
+    }
     if (this.score.downloadMbps <= 0 && this.score.uploadMbps <= 0) {
       return '下载 -- / 上传 --';
     }
     return `下载 ${this.formatMbps(this.score.downloadMbps)} / 上传 ${this.formatMbps(this.score.uploadMbps)}`;
   }
 
+  getBandwidthStageLabel(stageName: string, success: boolean, partial: boolean): string {
+    if (success) {
+      return `${stageName}阶段成功`;
+    }
+    return `${stageName}阶段${partial ? '部分完成' : '失败'}`;
+  }
+
+  getBandwidthStageSummary(downloadSuccess: boolean, uploadSuccess: boolean, downloadPartial: boolean = false, uploadPartial: boolean = false): string {
+    const downloadStatus = this.getBandwidthStageLabel('下载', downloadSuccess, downloadPartial);
+    const uploadStatus = this.getBandwidthStageLabel('上传', uploadSuccess, uploadPartial);
+    return `${downloadStatus}，${uploadStatus}`;
+  }
+
+  getScoreBandwidthStageSummary(score: HealthScore): string {
+    return this.getBandwidthStageSummary(score.downloadSuccess, score.uploadSuccess, score.downloadPartial, score.uploadPartial);
+  }
+
+  getProgressBandwidthSummary(progress: BandwidthProbeProgress): string {
+    const downloadMbps = this.calculateLiveProgressMbps(progress.downloadBytes, progress.downloadDurationMs);
+    const uploadMbps = this.calculateLiveProgressMbps(progress.uploadBytes, progress.uploadDurationMs);
+    return `下载 ${this.formatMbps(downloadMbps)} / 上传 ${this.formatMbps(uploadMbps)}`;
+  }
+
   getCurrentDownloadMbps(): number {
-    return this.checkState === 'checking' ? this.liveDownloadMbps : this.score.downloadMbps;
+    return this.checkState === RUN_STATE_CHECKING ? this.liveDownloadMbps : this.score.downloadMbps;
   }
 
   getCurrentUploadMbps(): number {
-    return this.checkState === 'checking' ? this.liveUploadMbps : this.score.uploadMbps;
+    return this.checkState === RUN_STATE_CHECKING ? this.liveUploadMbps : this.score.uploadMbps;
   }
 
   getCurrentDownloadBytes(): number {
-    return this.checkState === 'checking' ? this.liveDownloadBytes : this.score.downloadBytes;
+    return this.checkState === RUN_STATE_CHECKING ? this.liveDownloadBytes : this.score.downloadBytes;
   }
 
   getCurrentUploadBytes(): number {
-    return this.checkState === 'checking' ? this.liveUploadBytes : this.score.uploadBytes;
+    return this.checkState === RUN_STATE_CHECKING ? this.liveUploadBytes : this.score.uploadBytes;
   }
 
   getMetricLabel(kind: string): string {
@@ -2186,6 +2961,9 @@ struct Index {
   }
 
   hasSpeedReport(): boolean {
+    if (this.isSpeedTestCancelled()) {
+      return false;
+    }
     return this.score.testedAt > 0 || this.score.downloadMbps > 0 || this.score.uploadMbps > 0 || this.score.speedErrorMessage.length > 0;
   }
 
@@ -2204,6 +2982,9 @@ struct Index {
     const upload = this.score.uploadMbps;
     const latency = this.score.latencyMs;
     const jitter = this.score.jitterMs;
+    if (this.score.speedErrorMessage.length > 0 && (this.score.downloadPartial || this.score.uploadPartial || this.score.latencyPartial || !this.score.latencySuccess)) {
+      return download > 0 || upload > 0 ? '部分完成' : '失败';
+    }
     if (download >= 100 && upload >= 30 && (latency === 0 || latency <= 40) && jitter <= 20) {
       return '优秀';
     }
@@ -2224,7 +3005,7 @@ struct Index {
     if (label === '优秀' || label === '良好') {
       return '#11884F';
     }
-    if (label === '一般') {
+    if (label === '一般' || label === '部分完成') {
       return '#B57900';
     }
     return '#D94B4B';
@@ -2235,7 +3016,7 @@ struct Index {
     if (label === '优秀' || label === '良好') {
       return '#E5F6ED';
     }
-    if (label === '一般') {
+    if (label === '一般' || label === '部分完成') {
       return '#FFF3D6';
     }
     return '#FDECEC';
@@ -2244,6 +3025,9 @@ struct Index {
   getSpeedReportConclusion(): string {
     if (this.score.downloadMbps <= 0 && this.score.uploadMbps <= 0) {
       return this.score.speedErrorMessage.length > 0 ? this.score.speedErrorMessage : '本次未获得有效上传/下载结果，请检查网络出口、代理或测速节点可达性。';
+    }
+    if (this.score.speedErrorMessage.length > 0) {
+      return `${this.score.speedErrorMessage} 本次实测：下载 ${this.formatMbps(this.score.downloadMbps)} / ${this.formatBytes(this.score.downloadBytes)}，上传 ${this.formatMbps(this.score.uploadMbps)} / ${this.formatBytes(this.getReportUploadBytes())}。`;
     }
     const quality = this.getSpeedQualityLabel();
     const latencyText = this.score.latencyMs > 0 ? `延迟 ${this.score.latencyMs}ms` : '延迟未采样';
@@ -2257,11 +3041,44 @@ struct Index {
     return `本次带宽偏弱：下载 ${this.formatMbps(this.score.downloadMbps)}、上传 ${this.formatMbps(this.score.uploadMbps)}。建议切换网络、靠近路由器，或关闭代理后再次测速。`;
   }
 
+  getDownloadDataCaption(): string {
+    if (this.score.downloadSuccess) {
+      return this.formatDuration(this.score.downloadDurationMs);
+    }
+    if (this.score.downloadPartial) {
+      return `部分接收 · ${this.formatDuration(this.score.downloadDurationMs)}`;
+    }
+    return this.score.downloadErrorMessage.length > 0 ? '失败' : this.formatDuration(this.score.downloadDurationMs);
+  }
+
+  getReportUploadBytes(): number {
+    if (this.score.uploadSuccess) {
+      return this.score.uploadBytes;
+    }
+    return this.score.uploadConfirmedBytes > 0 ? this.score.uploadConfirmedBytes : this.score.uploadBytes;
+  }
+
+  getUploadDataCaption(): string {
+    if (this.score.uploadSuccess) {
+      return this.formatDuration(this.score.uploadDurationMs);
+    }
+    if (this.score.uploadPartial) {
+      return `已发送未确认 · ${this.formatDuration(this.score.uploadDurationMs)}`;
+    }
+    if (this.score.uploadRequestBodyBytes > 0) {
+      return '未确认';
+    }
+    return this.score.uploadErrorMessage.length > 0 ? '失败' : this.formatDuration(this.score.uploadDurationMs);
+  }
+
   getSpeedProgressLabel(): string {
     return `${Math.round(this.speedProgress)}% · ${this.formatDuration(this.liveElapsedMs)}`;
   }
 
   getSpeedTransferLabel(): string {
+    if (this.isSpeedTestCancelled()) {
+      return '已取消';
+    }
     if (this.speedPhase === 'download') {
       return `下行 ${this.formatBytes(this.liveDownloadBytes)}`;
     }
@@ -2275,6 +3092,9 @@ struct Index {
   }
 
   getSpeedProgressColor(): string {
+    if (this.isSpeedTestCancelled()) {
+      return '#B57900';
+    }
     if (this.speedPhase === 'upload') {
       return '#20BFC6';
     }
@@ -2314,13 +3134,19 @@ struct Index {
   }
 
   isSpeedPhaseReached(phase: string): boolean {
-    if (this.hasSpeedReport() && this.checkState !== 'checking') {
+    if (this.isSpeedTestCancelled()) {
+      return false;
+    }
+    if (this.hasSpeedReport() && this.checkState !== RUN_STATE_CHECKING) {
       return true;
     }
     return this.getSpeedPhaseOrder(this.speedPhase) >= this.getSpeedPhaseOrder(phase);
   }
 
   getSpeedPhaseText(): string {
+    if (this.isSpeedTestCancelled()) {
+      return '测速已取消，未生成成功报告';
+    }
     if (this.speedPhase === 'latency') {
       return '正在连接测速节点并采样延迟';
     }
@@ -2333,10 +3159,11 @@ struct Index {
     if (this.speedPhase === 'done') {
       return '测速完成，报告已生成';
     }
-    return '点击开始后进行 10 秒分阶段测速';
+    return '点击开始后按约 10 秒目标预算分阶段测速';
   }
 
   resetLiveSpeed(): void {
+    this.clearLiveSpeedSamples();
     this.liveDownloadMbps = 0;
     this.liveUploadMbps = 0;
     this.liveDownloadBytes = 0;
@@ -2361,26 +3188,113 @@ struct Index {
     }
   }
 
+  clearLiveSpeedSamples(): void {
+    this.liveDownloadSpeedSamples = [];
+    this.liveUploadSpeedSamples = [];
+  }
+
+  calculateLiveProgressMbps(bytes: number, durationMs: number): number {
+    if (bytes <= 0 || durationMs <= 0) {
+      return 0;
+    }
+    const mbps = bytes * 8 * 1000 / durationMs / 1000 / 1000;
+    return Math.round(mbps * 100) / 100;
+  }
+
+  averageLiveSpeedSamples(samples: Array<number>): number {
+    if (samples.length === 0) {
+      return 0;
+    }
+    let weightedTotal = 0;
+    let totalWeight = 0;
+    for (let index = 0; index < samples.length; index++) {
+      const weight = index + 1;
+      weightedTotal += samples[index] * weight;
+      totalWeight += weight;
+    }
+    if (totalWeight <= 0) {
+      return 0;
+    }
+    return Math.round(weightedTotal / totalWeight * 100) / 100;
+  }
+
+  getSmoothedLiveProgressMbps(kind: string, bytes: number, durationMs: number): number {
+    const sampleMbps = this.calculateLiveProgressMbps(bytes, durationMs);
+    if (sampleMbps <= 0) {
+      return kind === 'download' ? this.liveDownloadMbps : this.liveUploadMbps;
+    }
+
+    const samples = kind === 'download' ? this.liveDownloadSpeedSamples : this.liveUploadSpeedSamples;
+    samples.push(sampleMbps);
+    while (samples.length > LIVE_SPEED_SAMPLE_WINDOW) {
+      samples.shift();
+    }
+    return this.averageLiveSpeedSamples(samples);
+  }
+
   applyBandwidthProgress(progress: BandwidthProbeProgress): void {
+    if (this.checkState !== RUN_STATE_CHECKING || this.speedTestCancelRequested || this.speedPhase === RUN_STATE_CANCELLED) {
+      return;
+    }
+    const incomingOrder = this.getSpeedPhaseOrder(progress.phase);
+    const currentOrder = this.getSpeedPhaseOrder(this.speedPhase);
+    if (incomingOrder <= 0 || (currentOrder > 0 && incomingOrder < currentOrder)) {
+      return;
+    }
     this.speedPhase = progress.phase;
     this.speedProgress = progress.progress;
     this.liveElapsedMs = progress.elapsedMs;
-    this.liveDownloadBytes = progress.downloadBytes;
-    this.liveUploadBytes = progress.uploadBytes;
-    if (progress.downloadMbps > 0) {
-      this.liveDownloadMbps = progress.downloadMbps;
-    }
-    if (progress.uploadMbps > 0) {
-      this.liveUploadMbps = progress.uploadMbps;
-    }
-    if (progress.phase === 'download' && progress.downloadMbps > 0) {
-      this.statusMessage = `下载测速中：${this.formatMbps(progress.downloadMbps)}`;
-    } else if (progress.phase === 'upload' && progress.uploadMbps > 0) {
-      this.statusMessage = `上传测速中：${this.formatMbps(progress.uploadMbps)}`;
-    } else if (progress.phase === 'latency') {
+
+    if (progress.phase === 'latency') {
+      this.clearLiveSpeedSamples();
+      this.liveDownloadBytes = 0;
+      this.liveUploadBytes = 0;
+      this.liveDownloadMbps = 0;
+      this.liveUploadMbps = 0;
       this.statusMessage = `正在连接 ${SPEED_TEST_NODE_NAME}...`;
-    } else if (progress.phase === 'done') {
-      this.statusMessage = `测速完成：${this.getBandwidthSummaryLabel()}`;
+      return;
+    }
+
+    if (progress.phase === 'download') {
+      this.liveDownloadBytes = progress.downloadBytes;
+      this.liveUploadBytes = 0;
+      this.liveUploadMbps = 0;
+      const smoothedDownloadMbps = this.getSmoothedLiveProgressMbps('download', progress.downloadBytes, progress.downloadDurationMs);
+      if (smoothedDownloadMbps > 0) {
+        this.liveDownloadMbps = smoothedDownloadMbps;
+        this.statusMessage = `下载测速中：${this.formatMbps(smoothedDownloadMbps)}`;
+      } else {
+        this.statusMessage = '下载测速中：正在接收数据';
+      }
+      return;
+    }
+
+    if (progress.phase === 'upload') {
+      this.liveDownloadBytes = progress.downloadBytes;
+      const lockedDownloadMbps = this.calculateLiveProgressMbps(progress.downloadBytes, progress.downloadDurationMs);
+      if (lockedDownloadMbps > 0) {
+        this.liveDownloadMbps = lockedDownloadMbps;
+      } else {
+        this.liveDownloadMbps = 0;
+      }
+      this.liveUploadBytes = progress.uploadBytes;
+      const smoothedUploadMbps = this.getSmoothedLiveProgressMbps('upload', progress.uploadBytes, progress.uploadDurationMs);
+      if (smoothedUploadMbps > 0) {
+        this.liveUploadMbps = smoothedUploadMbps;
+        this.statusMessage = `上传测速中：${this.formatMbps(smoothedUploadMbps)}`;
+      } else {
+        this.liveUploadMbps = 0;
+        this.statusMessage = '上传测速中：正在发送数据';
+      }
+      return;
+    }
+
+    if (progress.phase === 'done') {
+      this.liveDownloadBytes = progress.downloadBytes;
+      this.liveUploadBytes = progress.uploadBytes;
+      this.liveDownloadMbps = this.calculateLiveProgressMbps(progress.downloadBytes, progress.downloadDurationMs);
+      this.liveUploadMbps = this.calculateLiveProgressMbps(progress.uploadBytes, progress.uploadDurationMs);
+      this.statusMessage = `测速完成：${this.getProgressBandwidthSummary(progress)}`;
     }
   }
 
@@ -2401,11 +3315,49 @@ struct Index {
     return Math.min(uploadScore, 60);
   }
 
-  async runHealthCheck(): Promise<void> {
-    if (this.checkState === 'checking') {
+  beginHealthCheckRun(): number {
+    this.speedTestRunId++;
+    this.speedTestCancelRequested = false;
+    return this.speedTestRunId;
+  }
+
+  canContinueHealthCheckRun(runId: number): boolean {
+    return this.pageActive &&
+      this.checkState === RUN_STATE_CHECKING &&
+      !this.speedTestCancelRequested &&
+      runId === this.speedTestRunId;
+  }
+
+  cancelHealthCheck(showResult: boolean = true): void {
+    if (this.checkState !== RUN_STATE_CHECKING) {
       return;
     }
-    this.checkState = 'checking';
+    this.speedTestCancelRequested = true;
+    this.speedTestRunId++;
+    this.stopTestingTicker();
+    this.checkState = RUN_STATE_CANCELLED;
+    this.speedPhase = 'cancelled';
+    this.clearLiveSpeedSamples();
+    this.liveDownloadMbps = 0;
+    this.liveUploadMbps = 0;
+    if (!showResult) {
+      return;
+    }
+    this.score = new HealthScore();
+    this.score.summary = '本次测速已取消，未生成带宽报告。';
+    this.score.suggestions = ['可重新开始约 10 秒目标预算的分阶段测速。'];
+    this.statusMessage = '测速已取消，未生成成功报告';
+    this.addHistory('网络体检', '用户取消了本次真实上传/下载测速，未生成成功报告。', '已取消');
+    this.updateDiagnosticLog('网络体检', '用户已取消测速；后续上传/下载阶段结果会被忽略，未生成成功报告。', '已取消');
+  }
+
+  async runHealthCheck(): Promise<void> {
+    if (this.checkState === RUN_STATE_CHECKING) {
+      this.cancelHealthCheck();
+      return;
+    }
+    const runId = this.beginHealthCheckRun();
+    this.checkState = RUN_STATE_CHECKING;
     this.statusMessage = '正在读取网络信息...';
     this.score = new HealthScore();
     this.resetLiveSpeed();
@@ -2415,17 +3367,31 @@ struct Index {
     let snapshotLimited: boolean = false;
     try {
       nextSnapshot = await this.readNetworkSnapshot();
+      if (!this.canContinueHealthCheckRun(runId)) {
+        return;
+      }
     } catch (error) {
+      if (!this.canContinueHealthCheckRun(runId)) {
+        return;
+      }
       snapshotLimited = true;
-      nextSnapshot.ssid = 'WiFi 信息受限';
-      nextSnapshot.networkType = '网络能力受限';
+      nextSnapshot.ssid = '--';
+      nextSnapshot.networkType = '默认网络状态未返回';
+      nextSnapshot.networkSource = '默认网络';
+      nextSnapshot.limitationMessage = '网络快照系统未返回/权限受限，仍将尝试默认网络测速';
       nextSnapshot.isWifiActive = false;
     }
 
-    this.snapshot = nextSnapshot;
-    this.statusMessage = `正在进行 ${SPEED_TEST_NODE_NAME} 10 秒测速...`;
+    this.setNetworkSnapshot(nextSnapshot);
+    if (!this.canContinueHealthCheckRun(runId)) {
+      return;
+    }
+    this.statusMessage = `正在进行 ${SPEED_TEST_NODE_NAME} 10 秒目标测速...`;
     try {
-      const nextScore: HealthScore = await this.calculateHealthScore(nextSnapshot);
+      const nextScore: HealthScore = await this.calculateHealthScore(nextSnapshot, runId);
+      if (!this.canContinueHealthCheckRun(runId)) {
+        return;
+      }
       this.score = nextScore;
       this.liveDownloadMbps = nextScore.downloadMbps;
       this.liveUploadMbps = nextScore.uploadMbps;
@@ -2435,21 +3401,37 @@ struct Index {
       this.speedProgress = 100;
       this.speedPhase = 'done';
 
-      if (nextScore.downloadMbps > 0 || nextScore.uploadMbps > 0) {
-        this.checkState = nextSnapshot.isWifiActive ? 'success' : (snapshotLimited ? 'permissionLimited' : 'noWifi');
-        this.statusMessage = snapshotLimited ? `网络信息受限，测速完成：${this.getBandwidthSummaryLabel()}` : `测速完成：${this.getBandwidthSummaryLabel()}`;
-        this.addHistory('网络体检', nextScore.summary, this.checkState === 'success' ? '完成' : '受限');
+      if (nextScore.downloadSuccess || nextScore.uploadSuccess) {
+        if (nextScore.speedErrorMessage.length > 0) {
+          this.checkState = RUN_STATE_PARTIAL;
+          this.statusMessage = snapshotLimited ? `网络信息受限，测速部分完成：${this.getScoreBandwidthStageSummary(nextScore)}` : `测速部分完成：${this.getScoreBandwidthStageSummary(nextScore)}`;
+          this.addHistory('网络体检', nextScore.summary, '部分完成');
+          this.updateDiagnosticLog('网络体检', this.getHealthDiagnosticDetail(nextScore), '部分完成');
+        } else {
+          this.checkState = this.hasReadableWifiIdentity(nextSnapshot) ? RUN_STATE_SUCCESS : (nextSnapshot.hasDefaultNet ? RUN_STATE_NO_WIFI : RUN_STATE_LIMITED);
+          this.statusMessage = snapshotLimited ? `网络信息受限，测速完成：${this.getBandwidthSummaryLabel()}` : `测速完成：${this.getBandwidthSummaryLabel()}`;
+          this.addHistory('网络体检', nextScore.summary, this.checkState === RUN_STATE_SUCCESS ? '完成' : '受限');
+          this.updateDiagnosticLog('网络体检', this.getHealthDiagnosticDetail(nextScore), this.checkState === RUN_STATE_SUCCESS ? '完成' : '受限');
+        }
       } else {
-        this.checkState = snapshotLimited ? 'permissionLimited' : 'error';
+        this.checkState = snapshotLimited ? RUN_STATE_LIMITED : RUN_STATE_ERROR;
         this.statusMessage = snapshotLimited ? `网络信息受限，${SPEED_TEST_NODE_NAME} 测速失败` : `${SPEED_TEST_NODE_NAME} 上传/下载测速失败，请检查网络或代理`;
         this.addHistory('网络体检', nextScore.summary, '测速失败');
+        this.updateDiagnosticLog('网络体检', this.getHealthDiagnosticDetail(nextScore), '测速失败');
       }
     } catch (error) {
-      this.checkState = 'error';
+      if (!this.canContinueHealthCheckRun(runId)) {
+        return;
+      }
+      this.checkState = RUN_STATE_ERROR;
       this.statusMessage = `${SPEED_TEST_NODE_NAME} 测速异常，请检查网络或代理`;
       this.addHistory('网络体检', '上传/下载测速异常，未能完成真实传输。', '测速失败');
+      this.updateDiagnosticLog('网络体检', '真实上传/下载请求异常，未能生成有效测速报告。请检查默认网络、代理、证书或节点可达性。', '测速失败');
     } finally {
-      this.stopTestingTicker();
+      if (this.speedTestRunId === runId) {
+        this.speedTestCancelRequested = false;
+        this.stopTestingTicker();
+      }
     }
   }
 
@@ -2457,46 +3439,66 @@ struct Index {
     return NetworkInfoService.readNetworkSnapshot();
   }
 
-  async calculateHealthScore(snapshot: NetworkSnapshot): Promise<HealthScore> {
+  async calculateHealthScore(snapshot: NetworkSnapshot, runId: number): Promise<HealthScore> {
     const result: HealthScore = new HealthScore();
     const target = this.getSelectedHealthTarget();
-    const bandwidth: BandwidthProbeResult = await this.measureBandwidth();
+    const bandwidth: BandwidthProbeResult = await this.measureBandwidth(runId);
     result.latencyMs = bandwidth.latencyMs;
     result.jitterMs = bandwidth.jitterMs;
+    result.latencySuccess = bandwidth.latencySuccess;
+    result.latencyPartial = bandwidth.latencyPartial;
+    result.latencyErrorMessage = bandwidth.latencyErrorMessage;
     result.downloadMbps = bandwidth.downloadMbps;
     result.uploadMbps = bandwidth.uploadMbps;
     result.downloadBytes = bandwidth.downloadBytes;
     result.uploadBytes = bandwidth.uploadBytes;
+    result.uploadRequestBodyBytes = bandwidth.uploadRequestBodyBytes;
+    result.uploadConfirmedBytes = bandwidth.uploadConfirmedBytes;
     result.downloadDurationMs = bandwidth.downloadDurationMs;
     result.uploadDurationMs = bandwidth.uploadDurationMs;
     result.testDurationMs = bandwidth.testDurationMs;
+    result.downloadSuccess = bandwidth.downloadSuccess;
+    result.downloadPartial = bandwidth.downloadPartial;
+    result.downloadErrorMessage = bandwidth.downloadErrorMessage;
+    result.uploadSuccess = bandwidth.uploadSuccess;
+    result.uploadPartial = bandwidth.uploadPartial;
+    result.uploadErrorMessage = bandwidth.uploadErrorMessage;
     result.testedAt = bandwidth.testedAt;
     result.speedNodeName = bandwidth.nodeName;
     result.speedErrorMessage = bandwidth.errorMessage;
     const speedScore: number = this.calculateBandwidthScore(bandwidth.downloadMbps, bandwidth.uploadMbps);
     const hasSpeed: boolean = bandwidth.downloadSuccess || bandwidth.uploadSuccess;
+    const hasWifiIdentity: boolean = this.hasReadableWifiIdentity(snapshot);
+    const bandwidthStageSummary: string = this.getBandwidthStageSummary(
+      bandwidth.downloadSuccess,
+      bandwidth.uploadSuccess,
+      bandwidth.downloadPartial,
+      bandwidth.uploadPartial
+    );
 
-    if (!snapshot.isWifiActive) {
+    if (!hasWifiIdentity) {
       result.networkScore = hasSpeed ? 58 : 40;
       result.speedScore = speedScore;
       result.signalScore = -1;
       result.deviceScore = 70;
-      result.summary = hasSpeed ? `WiFi 信息不可用或未连接，但已通过 ${bandwidth.nodeName} 完成真实带宽测速：下载 ${this.formatMbps(bandwidth.downloadMbps)}，上传 ${this.formatMbps(bandwidth.uploadMbps)}，延迟 ${this.formatMs(bandwidth.latencyMs)}。` : `当前无法读取 WiFi 信息，${bandwidth.nodeName} 上传/下载测速也未成功。`;
+      result.summary = hasSpeed ? `WiFi 详情系统未返回/权限受限，已通过 ${bandwidth.nodeName} 使用默认网络出口得到分阶段测速结果：${bandwidthStageSummary}，下载 ${this.formatMbps(bandwidth.downloadMbps)}，上传 ${this.formatMbps(bandwidth.uploadMbps)}，延迟 ${this.formatMs(bandwidth.latencyMs)}。` : `WiFi 详情系统未返回/权限受限，${bandwidth.nodeName} 上传/下载测速未成功。${bandwidthStageSummary}。`;
       result.suggestions = hasSpeed ? [
-        '模拟器或权限受限时 WiFi 字段可能显示为空，带宽结果来自默认网络出口。',
-        bandwidth.uploadSuccess && bandwidth.downloadSuccess ? '上传和下载已分阶段完成真实 HTTP 传输，可在真机网络下再次对比。' : '单项测速失败时，多半是测速节点、代理出口或网络策略限制。'
+        'SSID、BSSID、RSSI 仅在系统返回时展示；带宽结果来自默认网络出口。',
+        bandwidth.errorMessage.length > 0 ? bandwidth.errorMessage : '上传和下载已分阶段完成真实 HTTP 传输，可在真机网络下再次对比。'
       ] : ['请确认默认网络可访问当前测速节点。', '如果模拟器使用代理网络，建议真机复测上传/下载带宽。'];
       return result;
     }
 
-    const signalScore: number = snapshot.rssi >= -50 ? 95 : (snapshot.rssi >= -60 ? 86 : (snapshot.rssi >= -70 ? 72 : 55));
+    const wifiName = this.getNetworkTitle(snapshot);
+    const hasSignalDetail = snapshot.rssi !== 0 && snapshot.signalLevel > 0;
+    const signalScore: number = hasSignalDetail ? (snapshot.rssi >= -50 ? 95 : (snapshot.rssi >= -60 ? 86 : (snapshot.rssi >= -70 ? 72 : 55))) : -1;
     result.signalScore = signalScore;
     result.speedScore = speedScore;
-    result.networkScore = Math.round((signalScore + (speedScore > 0 ? speedScore : 55)) / 2);
+    result.networkScore = Math.round(((signalScore > 0 ? signalScore : 55) + (speedScore > 0 ? speedScore : 55)) / 2);
     result.deviceScore = 82;
-    result.summary = `已连接 ${snapshot.ssid}，测速节点 ${bandwidth.nodeName}，下载 ${this.formatMbps(bandwidth.downloadMbps)}，上传 ${this.formatMbps(bandwidth.uploadMbps)}，延迟 ${this.formatMs(bandwidth.latencyMs)}，抖动 ${this.formatMs(bandwidth.jitterMs)}。`;
+    result.summary = `已连接 ${wifiName}，测速节点 ${bandwidth.nodeName}，${bandwidthStageSummary}，下载 ${this.formatMbps(bandwidth.downloadMbps)}，上传 ${this.formatMbps(bandwidth.uploadMbps)}，延迟 ${this.formatMs(bandwidth.latencyMs)}，抖动 ${this.formatMs(bandwidth.jitterMs)}。`;
     result.suggestions = [
-      signalScore < 70 ? '信号偏弱，建议靠近路由器或检查 AP 覆盖。' : '信号质量良好，可继续观察漫游稳定性。',
+      hasSignalDetail ? (signalScore < 70 ? '信号偏弱，建议靠近路由器或检查 AP 覆盖。' : '信号质量良好，可继续观察漫游稳定性。') : 'RSSI 与信号等级系统未返回，报告不推断 WiFi 信号质量。',
       speedScore < 70 ? '上传/下载带宽偏低，可切换网络或在真机上对比测速。' : '上传/下载吞吐表现稳定，可继续观察高峰期波动。',
       bandwidth.errorMessage.length > 0 ? bandwidth.errorMessage : `连通性诊断目标仍为 ${target.name}，可在设置里切换 DNS/TCP/HTTP 工具目标。`,
       '若需要周边 WiFi 信道分析，请授予相关权限并在真机上测试。'
@@ -2508,7 +3510,7 @@ struct Index {
     return HttpProbeService.measureLatency(this.httpTarget, 3000);
   }
 
-  async measureBandwidth(): Promise<BandwidthProbeResult> {
+  async measureBandwidth(runId: number): Promise<BandwidthProbeResult> {
     return HttpProbeService.measureBandwidth(
       SPEED_TEST_NODE_NAME,
       SPEED_TEST_DOWNLOAD_URL,
@@ -2517,9 +3519,15 @@ struct Index {
       SPEED_TEST_UPLOAD_BYTES,
       20000,
       (progress: BandwidthProbeProgress) => {
-        this.applyBandwidthProgress(progress);
+        if (this.canContinueHealthCheckRun(runId)) {
+          this.applyBandwidthProgress(progress);
+        }
       },
-      SPEED_TEST_DURATION_MS
+      SPEED_TEST_DURATION_MS,
+      '',
+      (): boolean => {
+        return !this.canContinueHealthCheckRun(runId);
+      }
     );
   }
 }

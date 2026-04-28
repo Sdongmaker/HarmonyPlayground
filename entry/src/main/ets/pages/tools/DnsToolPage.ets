@@ -6,6 +6,7 @@ import { TargetInputCard } from '../../components/tools/TargetInputCard';
 import { QuickChipRow } from '../../components/tools/QuickChipRow';
 import { TerminalPanel } from '../../components/tools/TerminalPanel';
 import { WarningNotice } from '../../components/tools/WarningNotice';
+import { ToolLimitMessages } from '../../utils/ToolLimitMessages';
 
 @Entry
 @Component
@@ -14,7 +15,7 @@ struct DnsToolPage {
   @State unusedPort: string = '';
   @State running: boolean = false;
   @State status: string = '等待查询';
-  @State logs: Array<string> = ['输入域名后点击查询'];
+  @State logs: Array<string> = ['输入域名后点击查询；A/AAAA 来自系统返回 IP，CNAME 未返回时显示能力受限'];
   private quickTargets: Array<string> = ['www.huawei.com', 'www.baidu.com', 'www.qq.com', 'developer.huawei.com'];
 
   async run(): Promise<void> {
@@ -23,23 +24,28 @@ struct DnsToolPage {
     }
     this.running = true;
     this.status = '查询中';
-    this.logs = [`dig ${this.target} A`];
+    this.logs = [`resolve-system ${this.target} A AAAA CNAME`, DnsService.SYSTEM_RESOLVER_LIMITATION];
     try {
-      const result = await DnsService.resolveHost(this.target, 'A');
+      const result = await DnsService.resolveHost(this.target, '全部');
       this.status = result.success ? '完成' : '失败';
-      const lines: Array<string> = [`server: ${result.serverName}`, `duration: ${result.durationMs}ms`];
-      if (result.records.length === 0) {
-        lines.push(result.errorMessage.length > 0 ? result.errorMessage : '无解析记录');
-        lines.push('建议：先确认 HTTP GET 是否可访问，再排查 DNS、证书或模拟器网络策略。');
-      } else {
-        result.records.forEach((record: DnsRecord) => {
-          lines.push(`${record.value} ${record.type} ttl=${record.ttl}`);
-        });
+      const lines: Array<string> = [
+        `host: ${result.host}`,
+        `server: ${result.serverName}`,
+        `serverAddress: ${result.serverAddress}`,
+        `duration: ${result.durationMs}ms`,
+        DnsService.SYSTEM_RESOLVER_LIMITATION,
+        'type | value | duration | error',
+        this.buildRecordLine('A', result.records, result.durationMs, result.errorMessage),
+        this.buildRecordLine('AAAA', result.records, result.durationMs, result.errorMessage),
+        this.buildCnameLimitLine()
+      ];
+      if (!result.success) {
+        lines.push(ToolLimitMessages.DNS_FAILURE_ACTION);
       }
       this.logs = lines;
     } catch (error) {
       this.status = '失败';
-      this.logs = ['DNS 查询失败，请检查域名和网络状态。', '模拟器可能受 DNS、代理或默认网络能力限制；请先验证 HTTP GET，再在真机网络下复测。'];
+      this.logs = ['DNS 查询失败，请检查域名和网络状态。', ToolLimitMessages.DNS_FAILURE_ACTION];
     } finally {
       this.running = false;
     }
@@ -49,8 +55,8 @@ struct DnsToolPage {
     Column() {
       ToolPageShell({ title: 'DNS 查询', subtitle: '使用系统 DNS 解析主机地址', accentColor: '#2E8CA0' }) {
         WarningNotice({
-          title: '能力限制',
-          message: '当前使用系统 DNS API，TTL、CNAME 和自定义 DNS 服务器字段可能无法完整获取。模拟器 DNS/代理策略可能影响结果，请结合 HTTP GET 验证。',
+          title: '能力边界',
+          message: DnsService.SYSTEM_RESOLVER_LIMITATION + ToolLimitMessages.DNS + ToolLimitMessages.HTTP_FALLBACK,
           accentColor: '#2E8CA0'
         })
         TargetInputCard({ title: '域名', placeholder: '例如 www.huawei.com', target: $target, showPort: false, port: $unusedPort })
@@ -58,11 +64,30 @@ struct DnsToolPage {
           this.target = value;
         } })
         this.ActionButton('查询')
-        TerminalPanel({ title: this.status, command: `dig ${this.target} A`, logs: this.logs, accentColor: '#2E8CA0' })
+        TerminalPanel({ title: this.status, command: `resolve-system ${this.target} A AAAA CNAME`, logs: this.logs, accentColor: '#2E8CA0' })
       }
     }
     .width('100%')
     .height('100%')
+  }
+
+  buildRecordLine(recordType: string, records: Array<DnsRecord>, durationMs: number, resultError: string): string {
+    const values: Array<string> = [];
+    records.forEach((record: DnsRecord) => {
+      if (record.type === recordType && values.indexOf(record.value) < 0) {
+        values.push(record.value);
+      }
+    });
+    const valueText = values.length > 0 ? values.join(', ') : '系统未返回';
+    let errorText = values.length > 0 ? '--' : '系统未返回该类型地址';
+    if (records.length === 0 && resultError.length > 0) {
+      errorText = resultError;
+    }
+    return `${recordType} | ${valueText} | ${durationMs}ms | ${errorText}`;
+  }
+
+  buildCnameLimitLine(): string {
+    return `CNAME | 系统未返回/能力受限 | -- | ${DnsService.CNAME_UNAVAILABLE_MESSAGE}`;
   }
 
   @Builder

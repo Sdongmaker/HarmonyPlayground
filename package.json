@@ -1,4 +1,10 @@
 {
+  "scripts": {
+    "verify:build": "bash scripts/verify-build.sh",
+    "device:start": "bash scripts/install-start.sh",
+    "device:capture": "bash scripts/capture-screen.sh",
+    "device:cold-start": "bash scripts/cold-start-smoke.sh"
+  },
   "devDependencies": {
     "@ohos/hvigor": "^6.23.5",
     "@ohos/hvigor-ohos-plugin": "^6.23.5"

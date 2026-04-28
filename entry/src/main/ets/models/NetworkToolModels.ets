@@ -104,15 +104,25 @@ export class BandwidthProbeResult {
   nodeName: string = '';
   downloadUrl: string = '';
   uploadUrl: string = '';
+  latencyUrl: string = '';
   latencyMs: number = 0;
   jitterMs: number = 0;
   latencySamples: Array<number> = [];
+  latencySuccess: boolean = false;
+  latencyPartial: boolean = false;
+  latencyErrorMessage: string = '';
   downloadBytes: number = 0;
   downloadDurationMs: number = 0;
   downloadMbps: number = 0;
+  downloadPartial: boolean = false;
+  downloadErrorMessage: string = '';
   uploadBytes: number = 0;
+  uploadRequestBodyBytes: number = 0;
+  uploadConfirmedBytes: number = 0;
   uploadDurationMs: number = 0;
   uploadMbps: number = 0;
+  uploadPartial: boolean = false;
+  uploadErrorMessage: string = '';
   testDurationMs: number = 0;
   testedAt: number = 0;
   downloadSuccess: boolean = false;
@@ -128,6 +138,8 @@ export class BandwidthProbeProgress {
   downloadDurationMs: number = 0;
   downloadMbps: number = 0;
   uploadBytes: number = 0;
+  uploadRequestBodyBytes: number = 0;
+  uploadConfirmedBytes: number = 0;
   uploadDurationMs: number = 0;
   uploadMbps: number = 0;
 }
@@ -202,6 +214,18 @@ export class PortDefinition {
   }
 }
 
+export class TcpPortGroup {
+  name: string = '';
+  description: string = '';
+  ports: Array<PortDefinition> = [];
+
+  constructor(name: string, description: string, ports: Array<PortDefinition>) {
+    this.name = name;
+    this.description = description;
+    this.ports = ports;
+  }
+}
+
 export class LanDeviceResult {
   name: string = '';
   ip: string = '';
@@ -242,6 +266,7 @@ export class DnsServerOption {
 }
 
 export const TCP_PORTS: Array<PortDefinition> = [
+  new PortDefinition(20, 'TCP', 'FTP Data'),
   new PortDefinition(21, 'TCP', 'FTP'),
   new PortDefinition(22, 'TCP', 'SSH'),
   new PortDefinition(23, 'TCP', 'Telnet'),
@@ -251,12 +276,51 @@ export const TCP_PORTS: Array<PortDefinition> = [
   new PortDefinition(110, 'TCP', 'POP3'),
   new PortDefinition(139, 'TCP', 'NetBIOS'),
   new PortDefinition(143, 'TCP', 'IMAP'),
+  new PortDefinition(389, 'TCP', 'LDAP'),
   new PortDefinition(443, 'TCP', 'HTTPS'),
   new PortDefinition(445, 'TCP', 'SMB'),
+  new PortDefinition(465, 'TCP', 'SMTPS'),
   new PortDefinition(554, 'TCP', 'RTSP'),
+  new PortDefinition(587, 'TCP', 'SMTP Submission'),
+  new PortDefinition(993, 'TCP', 'IMAPS'),
+  new PortDefinition(995, 'TCP', 'POP3S'),
+  new PortDefinition(1433, 'TCP', 'SQL Server'),
+  new PortDefinition(1521, 'TCP', 'Oracle'),
+  new PortDefinition(3306, 'TCP', 'MySQL'),
+  new PortDefinition(3389, 'TCP', 'RDP'),
+  new PortDefinition(5432, 'TCP', 'PostgreSQL'),
+  new PortDefinition(5900, 'TCP', 'VNC'),
+  new PortDefinition(6379, 'TCP', 'Redis'),
   new PortDefinition(8000, 'TCP', 'HTTP Alt'),
   new PortDefinition(8080, 'TCP', 'HTTP Proxy'),
-  new PortDefinition(8899, 'TCP', 'Camera')
+  new PortDefinition(8443, 'TCP', 'HTTPS Alt'),
+  new PortDefinition(8899, 'TCP', 'ONVIF/Camera'),
+  new PortDefinition(9200, 'TCP', 'Elasticsearch'),
+  new PortDefinition(27017, 'TCP', 'MongoDB')
+];
+
+export const TCP_PORT_GROUPS: Array<TcpPortGroup> = [
+  new TcpPortGroup('Web', 'HTTP / HTTPS', [
+    new PortDefinition(80, 'TCP', 'HTTP'),
+    new PortDefinition(443, 'TCP', 'HTTPS')
+  ]),
+  new TcpPortGroup('SSH', '远程登录', [
+    new PortDefinition(22, 'TCP', 'SSH')
+  ]),
+  new TcpPortGroup('DNS', '域名解析', [
+    new PortDefinition(53, 'TCP', 'DNS')
+  ]),
+  new TcpPortGroup('SMB', 'Windows 文件共享', [
+    new PortDefinition(139, 'TCP', 'NetBIOS'),
+    new PortDefinition(445, 'TCP', 'SMB')
+  ]),
+  new TcpPortGroup('RTSP', '摄像头 / 视频流', [
+    new PortDefinition(554, 'TCP', 'RTSP')
+  ]),
+  new TcpPortGroup('常用扩展', 'Web 代理 / 备用 HTTPS', [
+    new PortDefinition(8080, 'TCP', 'HTTP Proxy'),
+    new PortDefinition(8443, 'TCP', 'HTTPS Alt')
+  ])
 ];
 
 export const UDP_PORTS: Array<PortDefinition> = [
@@ -292,13 +356,24 @@ export function getPortName(port: number, protocol: string = 'TCP'): string {
   return 'Custom';
 }
 
-export function buildPingSummary(results: Array<PingProbeResult>, sent: number): PingSummary {
+export function getPortServiceHint(port: number, protocol: string = 'TCP'): string {
+  const source = protocol === 'UDP' ? UDP_PORTS : TCP_PORTS;
+  for (let index = 0; index < source.length; index++) {
+    if (source[index].port === port) {
+      return `${source[index].name} / ${protocol} ${port}`;
+    }
+  }
+  return `自定义端口 / ${protocol} ${port}`;
+}
+
+export function buildPingSummary(results: Array<PingProbeResult>): PingSummary {
   const summary = new PingSummary();
-  summary.sent = sent;
-  summary.received = results.filter((item: PingProbeResult) => item.success).length;
-  summary.lost = sent - summary.received;
-  summary.lossRate = sent <= 0 ? 0 : Math.round(summary.lost * 100 / sent);
-  const samples = results.filter((item: PingProbeResult) => item.success).map((item: PingProbeResult) => item.durationMs);
+  const successResults = results.filter((item: PingProbeResult) => item.success);
+  const samples = successResults.map((item: PingProbeResult) => item.durationMs);
+  summary.sent = results.length;
+  summary.received = successResults.length;
+  summary.lost = Math.max(0, summary.sent - summary.received);
+  summary.lossRate = summary.sent <= 0 ? 0 : Math.round(summary.lost * 100 / summary.sent);
   if (samples.length === 0) {
     return summary;
   }

@@ -2,7 +2,9 @@ import { AppColors } from '../theme/AppTheme';
 
 @Component
 export struct SectionHeader {
+  @Prop
   title: string = '';
+  @Prop
   caption: string = '';
 
   build() {

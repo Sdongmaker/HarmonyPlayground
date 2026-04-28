@@ -6,6 +6,8 @@ import { ToolPageShell } from '../../components/tools/ToolPageShell';
 import { ProgressPanel } from '../../components/tools/ProgressPanel';
 import { ResultStatGrid, ResultStatItem } from '../../components/tools/ResultStatGrid';
 import { TerminalPanel } from '../../components/tools/TerminalPanel';
+import { WarningNotice } from '../../components/tools/WarningNotice';
+import { ToolLimitMessages } from '../../utils/ToolLimitMessages';
 
 class LatencyDisplayItem {
   category: string = '';
@@ -59,12 +61,16 @@ struct LatencyTestToolPage {
       this.progress = Math.round((index + 1) * 100 / this.targets.length);
     }
     this.avgMs = this.successCount > 0 ? Math.round(total / this.successCount) : 0;
+    if (this.successCount === 0) {
+      this.logs = this.logs.concat(['全部目标失败，平均延迟保持 0。', ToolLimitMessages.SPEED_NODE_UNREACHABLE_ACTION]);
+    }
     this.running = false;
   }
 
   build() {
     Column() {
       ToolPageShell({ title: '延迟测试', subtitle: '多目标 HTTP 响应延迟', accentColor: '#35B957' }) {
+        WarningNotice({ title: '能力边界', message: ToolLimitMessages.LATENCY + ToolLimitMessages.HTTP_FALLBACK, accentColor: '#35B957' })
         this.ActionButton('开始测试')
         ProgressPanel({ title: '测试进度', progress: this.progress, current: this.running ? '正在测试目标' : '已完成', scanned: this.successCount, total: this.targets.length, accentColor: '#35B957' })
         this.LatencyTargetPanel()

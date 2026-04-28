@@ -2,15 +2,15 @@
   "string": [
     {
       "name": "module_desc",
-      "value": "module description"
+      "value": "网络诊断工具模块"
     },
     {
       "name": "EntryAbility_desc",
-      "value": "description"
+      "value": "网络诊断工具入口"
     },
     {
       "name": "EntryAbility_label",
-      "value": "网络诊断"
+      "value": "网络诊断工具"
     },
     {
       "name": "permission_location_reason",

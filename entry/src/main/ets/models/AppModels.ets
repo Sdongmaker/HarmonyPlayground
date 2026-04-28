@@ -15,10 +15,21 @@ export class NetworkSnapshot {
   band: number = 0;
   linkSpeed: number = 0;
   ip: string = '--';
+  ipv6: string = '--';
   gateway: string = '--';
   dns: string = '--';
+  dnsList: Array<string> = [];
+  ipv4DnsList: Array<string> = [];
+  ipv6DnsList: Array<string> = [];
   isWifiActive: boolean = false;
-  networkType: string = '未知网络';
+  hasDefaultNet: boolean = false;
+  isEmulatorNetwork: boolean = false;
+  networkType: string = '系统未返回/受限';
+  networkSource: string = '系统未返回/受限';
+  networkTypeSource: string = '系统未返回/受限';
+  interfaceName: string = '--';
+  updatedAt: number = 0;
+  limitationMessage: string = '';
   signalLevel: number = 0;
 }
 
@@ -31,13 +42,24 @@ export class HealthScore {
   suggestions: Array<string> = ['连接 WiFi 后可读取更完整的网络信息。'];
   latencyMs: number = 0;
   jitterMs: number = 0;
+  latencySuccess: boolean = false;
+  latencyPartial: boolean = false;
+  latencyErrorMessage: string = '';
   downloadMbps: number = 0;
   uploadMbps: number = 0;
   downloadBytes: number = 0;
   uploadBytes: number = 0;
+  uploadRequestBodyBytes: number = 0;
+  uploadConfirmedBytes: number = 0;
   downloadDurationMs: number = 0;
   uploadDurationMs: number = 0;
   testDurationMs: number = 0;
+  downloadSuccess: boolean = false;
+  downloadPartial: boolean = false;
+  downloadErrorMessage: string = '';
+  uploadSuccess: boolean = false;
+  uploadPartial: boolean = false;
+  uploadErrorMessage: string = '';
   testedAt: number = 0;
   speedNodeName: string = '';
   speedErrorMessage: string = '';
@@ -69,8 +91,9 @@ export class DeviceItem {
   status: string = '';
   lastSeen: string = '';
   isTrusted: boolean = false;
+  evidenceSource: string = '';
 
-  constructor(name: string, ip: string, mac: string, vendor: string, status: string, lastSeen: string, isTrusted: boolean) {
+  constructor(name: string, ip: string, mac: string, vendor: string, status: string, lastSeen: string, isTrusted: boolean, evidenceSource: string = '') {
     this.name = name;
     this.ip = ip;
     this.mac = mac;
@@ -78,6 +101,7 @@ export class DeviceItem {
     this.status = status;
     this.lastSeen = lastSeen;
     this.isTrusted = isTrusted;
+    this.evidenceSource = evidenceSource;
   }
 }
 
